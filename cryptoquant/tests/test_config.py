@@ -86,7 +86,7 @@ def test_embargo_shorter_than_label_horizon_rejected(tmp_path: Path) -> None:
 
 
 def test_invalid_orderbook_depth_rejected(tmp_path: Path) -> None:
-    override = _write_override(tmp_path, {"data": {"orderbook_depth_levels": 7}})
+    override = _write_override(tmp_path, {"data": {"stream_depth_levels": 7}})
     with pytest.raises(ConfigError):
         load_config(env={"CQ_CONFIG_OVERRIDE": override, "CQ_DATA_DIR": str(tmp_path)})
 

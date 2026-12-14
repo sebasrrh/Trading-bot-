@@ -75,6 +75,7 @@ class RejectionCode(StrEnum):
     TRADING_HALTED = "trading_halted"
     DATA_STALE = "data_stale"
     DATA_INCOMPLETE = "data_incomplete"
+    CLOCK_SKEW = "clock_skew"
     INSUFFICIENT_HISTORY = "insufficient_history"
     NO_SIGNAL = "no_signal"
     REGIME_FILTER = "regime_filter"

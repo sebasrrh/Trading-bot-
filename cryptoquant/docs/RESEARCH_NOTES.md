@@ -12,17 +12,17 @@ against the live API from this environment yet. Phase 2 replaces them with fetch
 ## 1. Data limitations
 
 ### 1.1 Network access in the development environment
-The development container used for Phase 1 cannot reach `api.binance.com`, CoinGecko,
-CoinGlass, CryptoPanic or FRED (blocked by its network policy). Phase 1 needs no market
-data. **Phase 2 cannot verify real data quality until those hosts are allowed**, or the
-collector is run on a machine with normal internet access.
+*(Updated Phase 2.)* The development environment now allows Binance's market-data hosts
+(`data-api.binance.vision`, `data-stream.binance.vision`, `data.binance.vision`).
+CoinGecko, CoinGlass, CryptoPanic and FRED are still not reachable from it; they are
+optional and not needed until their phases.
 
 ### 1.2 Binance geography and endpoints
-* `api.binance.com` refuses requests from some jurisdictions (e.g. the US, with HTTP 451)
-  **(verify)**. Binance also documents `data-api.binance.vision` as a public-market-data-only
-  endpoint, and `data.binance.vision` as bulk historical archives (klines, aggTrades) with
-  checksums. The collector will support all three, and the bulk archives are the preferred
-  source for multi-year backfill: they are faster and avoid REST rate limits.
+* **Verified:** `api.binance.com` answered HTTP 451 ("restricted location") from the
+  development environment. The documented market-data-only endpoints
+  (`data-api.binance.vision`, `data-stream.binance.vision`) and the bulk archives
+  (`data.binance.vision`, SHA-256 checksummed) work and need no account. They are the
+  defaults. A full backfill from the archives takes about 10 minutes. See `docs/DATA.md`.
 * Weight-based rate limits are enforced through CCXT's limiter plus our own backoff.
 
 ### 1.3 What history does and does not exist
@@ -53,22 +53,26 @@ produced at collection time and stored with that timestamp (`news.use_in_backtes
 
 ## 2. Capital and exchange-constraint limitations
 
-Initial capital: 500 MXN ≈ **27.8 USDT** at the placeholder rate of 18 MXN/USDT.
+Initial capital: 500 MXN ≈ **25.2 USDT** at the live Binance USDT/MXN mid of 19.82
+(2026-12-14). The Phase 1 placeholder (18.0) overstated it by 10%. The collector now
+refreshes the rate from Binance.
 
-Assumed BTC/USDT filters **(verify)**: min notional 5 USDT, quantity step 0.00001 BTC.
+Verified BTC/USDT filters (exchangeInfo, 2026-12-14): min notional **5 USDT** (applies to
+market orders too), quantity step and min qty **0.00001 BTC**, tick **0.01 USDT**, market
+orders capped at ~226 BTC. The minimum order is ~20% of equity.
 
 With risk per trade `r` and stop distance `s` (as a fraction of price), notional = `r·E / s`:
 
 | Risk/trade | Risk (USDT) | Smallest stop (notional ≤ equity) | Largest stop (notional ≥ 5 USDT) |
 |---|---|---|---|
-| 0.5% | 0.139 | 0.50% | 2.78% |
-| 1.0% | 0.278 | 1.00% | 5.56% |
+| 0.5% | 0.126 | 0.50% | 2.52% |
+| 1.0% | 0.252 | 1.00% | 5.04% |
 
 * Stops tighter than the left column would need more than 100% exposure, so the size gets
   capped and the real risk is lower than planned. Stops wider than the right column are
   below the exchange minimum, so **NO TRADE** (we never size up to meet minimums).
 * Quantity granularity matters at this size: one 0.00001 BTC step is worth `0.00001·P`.
-  At a hypothetical P = 100,000 USDT that is 1 USDT, about 3.6% of equity, so rounding
+  At the observed P ≈ 45,600 USDT that is 0.46 USDT, **1.8% of equity**, so rounding
   can change realized risk noticeably. Sizing rounds *down* and re-checks risk.
 * Absolute P&L will be cents per trade. The value of this phase is validating the process,
   not the income.
@@ -82,10 +86,20 @@ With risk per trade `r` and stop distance `s` (as a fraction of price), notional
 * Binance spot base-tier fee: 0.10% maker and taker **(verify)**, i.e. ~**20 bps round trip**
   with taker execution, before spread and slippage. BTC/USDT spread is usually tiny (often
   around 1 tick), so fees dominate.
-* Illustrative volatility: at ~50% annualized BTC volatility, one-period σ is roughly
-  27 bps per 15m, 54 bps per 1h and 108 bps per 4h (σ·√(Δt), assuming i.i.d. returns,
-  which isn't true but gives the scale). Phase 2 measures the real figures.
-* Round-trip costs therefore equal **~0.75σ of a 15m bar** but only **~0.2σ over 4h**.
+* Measured volatility, BTC/USDT close-to-close log returns, 2024-01-01 → 2026-12-14
+  (returns across exchange gaps excluded):
+
+  | Bar | σ | mean \|r\| | median \|r\| | p95 \|r\| | annualized | excess kurtosis |
+  |---|---|---|---|---|---|---|
+  | 15m | 26.1 bps | 16.7 | 10.9 | 50.8 | 48.8% | 20.0 |
+  | 1h | 51.4 bps | 33.0 | 21.1 | 103.5 | 48.1% | 10.6 |
+  | 4h | 101.3 bps | 67.1 | 43.6 | 213.5 | 47.4% | 6.8 |
+
+  Last 90 days: 15m σ 30.5 bps, 4h σ 117.5 bps (≈55–57% annualized). The full history
+  since 2017 is more volatile (15m σ 39 bps, ~73% annualized): the regime mix matters.
+* Round-trip taker costs (~20 bps) are **~0.8σ of a 15m bar** and about **1.8× the median
+  15m move**, versus ~0.2σ and ~0.46× the median move over 4h. Returns are strongly
+  fat-tailed, so σ overstates the *typical* move: the median is the more sobering number.
 
 **Implications:**
 1. A 15m *signal* timeframe is fine, but the *holding horizon* has to be hours, not bars,

@@ -50,6 +50,10 @@ src = ["src", "tests"]
 select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "DTZ", "PL"]
 ignore = ["PLR0913", "PLR2004", "PLR0911", "PLR0912"]
 
+[tool.ruff.lint.per-file-ignores]
+# Commands import heavy modules lazily so safety commands never load the exchange client.
+"src/cryptoquant/cli.py" = ["PLC0415"]
+
 [tool.mypy]
 python_version = "3.12"
 strict = true

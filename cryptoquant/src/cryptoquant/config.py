@@ -43,7 +43,6 @@ _FORBIDDEN_YAML_KEY_FRAGMENTS = (
     "private_key",
 )
 _ENV_ONLY_KEYS = ("paper_trading", "live_trading_enabled", "live_trading_confirmation")
-_BINANCE_DEPTH_LIMITS = frozenset({5, 10, 20, 50, 100, 500, 1000, 5000})
 
 
 class _Section(BaseModel):
@@ -54,7 +53,11 @@ class AccountConfig(_Section):
     initial_capital: float = Field(gt=0)
     initial_capital_currency: str = "MXN"
     quote_currency: str = "USDT"
+    # Fallback/initial FX rate. With fx_source=exchange the live USDT/MXN mid is used
+    # for reporting once fetched; the fallback is only used to size the initial capital.
     mxn_per_quote: float = Field(gt=0)
+    fx_source: Literal["static", "exchange"] = "exchange"
+    fx_symbol: str = "USDT/MXN"
 
     @property
     def initial_capital_quote(self) -> float:
@@ -91,20 +94,29 @@ class RestConfig(_Section):
 
 
 class DataConfig(_Section):
+    # Market-data-only endpoints (official; see docs/DATA.md). api.binance.com refuses
+    # some regions with HTTP 451, these do not require an account.
+    rest_base_url: str = "https://data-api.binance.vision/api/v3"
+    ws_base_url: str = "wss://data-stream.binance.vision"
+    archive_base_url: str = "https://data.binance.vision"
     candle_close_grace_seconds: float = Field(3.0, ge=0, le=60)
-    max_candle_lag_bars: float = Field(1.5, gt=0, le=10)
+    # Most-recent closed candles allowed to be missing before data counts as stale.
+    max_missing_recent_bars: int = Field(0, ge=0, le=10)
+    max_clock_offset_ms: int = Field(1000, gt=0, le=60_000)
     orderbook_max_age_seconds: float = Field(5.0, gt=0, le=300)
-    orderbook_depth_levels: int = 20
+    # REST /api/v3/depth accepts 1..7500 (weight 5 up to 100 levels).
+    orderbook_depth_levels: int = Field(20, ge=1, le=5000)
+    # The partial book depth stream only offers 5, 10 or 20 levels.
+    stream_depth_levels: Literal[5, 10, 20] = 20
     min_history_bars: int = Field(400, ge=50)
+    stream_stale_seconds: float = Field(30.0, gt=0, le=600)
+    ws_max_connection_hours: float = Field(23.0, gt=0, lt=24)
+    orderbook_snapshot_interval_seconds: float = Field(60.0, gt=0)
+    metadata_refresh_minutes: float = Field(360.0, gt=0)
+    fx_refresh_minutes: float = Field(5.0, gt=0)
+    # Stop issuing REST calls once this share of the per-minute weight budget is used.
+    max_weight_utilisation: float = Field(0.6, gt=0, le=0.9)
     rest: RestConfig = RestConfig()
-
-    @model_validator(mode="after")
-    def _check(self) -> DataConfig:
-        if self.orderbook_depth_levels not in _BINANCE_DEPTH_LIMITS:
-            raise ValueError(
-                f"orderbook_depth_levels must be one of {sorted(_BINANCE_DEPTH_LIMITS)}"
-            )
-        return self
 
 
 class LiquidityConfig(_Section):

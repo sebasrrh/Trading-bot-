@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import logging
 import sys
 from collections.abc import Sequence
+from typing import Any
 
 from cryptoquant import __version__
 from cryptoquant.config import AppConfig, load_config
 from cryptoquant.core.errors import ConfigError
-from cryptoquant.db.session import create_db_engine, init_db
+from cryptoquant.core.timeutils import Timeframe, ms_to_dt
+from cryptoquant.db.session import create_db_engine, init_db, make_session_factory, session_scope
 from cryptoquant.logging_setup import setup_logging
 from cryptoquant.safety import engage_kill_switch, evaluate_safety, release_kill_switch
 
@@ -74,6 +77,192 @@ def _cmd_release_kill(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _date_ms(value: str) -> int:
+    from datetime import UTC, datetime
+
+    return int(datetime.fromisoformat(value).replace(tzinfo=UTC).timestamp() * 1000)
+
+
+def _services(cfg: AppConfig) -> tuple[Any, Any, Any, Any]:
+    from cryptoquant.data.archive import BinanceArchive
+    from cryptoquant.data.binance import PublicMarketDataClient
+    from cryptoquant.data.history import HistoryManager
+    from cryptoquant.data.retry import RetryPolicy
+
+    engine = create_db_engine(cfg.database.url, echo=cfg.database.echo)
+    init_db(engine)
+    factory = make_session_factory(engine)
+    client = PublicMarketDataClient(cfg)
+    r = cfg.data.rest
+    archive = BinanceArchive(
+        cfg.data.archive_base_url,
+        cfg.paths.data_dir / "archive",
+        policy=RetryPolicy(r.max_retries, r.backoff_base_seconds, r.backoff_max_seconds),
+    )
+    return factory, client, archive, HistoryManager(cfg, factory, client, archive)
+
+
+def _timeframes(cfg: AppConfig, names: list[str] | None) -> list[Timeframe]:
+    return [Timeframe(n) for n in names] if names else list(cfg.market.timeframes)
+
+
+def _print(obj: Any) -> None:
+    print(json.dumps(obj, indent=2, default=str))
+
+
+def _cmd_market_info(cfg: AppConfig, _args: argparse.Namespace) -> int:
+    _, client, _, _ = _services(cfg)
+    meta = client.fetch_market_metadata()
+    cs = client.clock_sync()
+    ob = client.fetch_order_book()
+    fx, _bt = client.fetch_fx_mid()
+    bid_d, ask_d = ob.depth_quote_within(cfg.liquidity.depth_band_bps)
+    _print(
+        {
+            "symbol": meta.symbol,
+            "status": meta.status,
+            "tick_size": meta.tick_size,
+            "step_size": meta.step_size,
+            "min_qty": meta.min_qty,
+            "max_qty": meta.max_qty,
+            "market_max_qty": meta.market_max_qty,
+            "min_notional": meta.min_notional,
+            "max_notional": meta.max_notional,
+            "weight_limit_1m": client.weight_limit_1m,
+            "clock_offset_ms": cs.offset_ms,
+            "clock_round_trip_ms": cs.round_trip_ms,
+            "mid": ob.mid,
+            "spread_bps": ob.spread_bps,
+            f"depth_within_{cfg.liquidity.depth_band_bps:g}bps_quote": [bid_d, ask_d],
+            "imbalance_top10": ob.imbalance(10),
+            f"fx_{cfg.account.fx_symbol}": fx,
+            "initial_capital_quote_at_live_fx": cfg.account.initial_capital / fx,
+            "qty_step_value_quote": (meta.step_size or 0) * ob.mid,
+        }
+    )
+    return 0
+
+
+def _cmd_backfill(cfg: AppConfig, args: argparse.Namespace) -> int:
+    _, _, _, history = _services(cfg)
+    start = _date_ms(args.since)
+    end = _date_ms(args.until) if args.until else None
+    out = []
+    for tf in _timeframes(cfg, args.timeframes):
+        rep = history.backfill(tf, start, end, use_archive=not args.no_archive)
+        out.append(
+            {
+                "timeframe": tf.value,
+                "inserted": rep.candles_inserted,
+                "received": rep.candles_received,
+                "archive_files": rep.archive_files,
+                "archive_missing": rep.archive_missing,
+                "rest_ranges": rep.rest_ranges,
+                "duplicates": rep.duplicates,
+                "rejected_rows": rep.rejected_rows,
+                "close_time_anomalies": rep.anomalies,
+                "revisions": rep.revisions,
+                "gaps_remaining": [g.as_dict() for g in rep.gaps_after],
+            }
+        )
+    _print(out)
+    return 0
+
+
+def _cmd_backfill_flow(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from datetime import date, timedelta
+
+    _, _, _, history = _services(cfg)
+    d, end = date.fromisoformat(args.since), date.fromisoformat(args.until)
+    results = {}
+    while d <= end:
+        results[d.isoformat()] = history.backfill_flow_archive(d)
+        d += timedelta(days=1)
+    _print(results)
+    return 0
+
+
+def _cmd_quality_report(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from cryptoquant.core.timeutils import utc_now_ms
+    from cryptoquant.data.quality import assess
+
+    factory, client, _, _ = _services(cfg)
+    cs = client.clock_sync()
+    with session_scope(factory) as s:
+        rep = assess(
+            s,
+            cfg,
+            utc_now_ms(),
+            timeframes=tuple(_timeframes(cfg, args.timeframes)),
+            clock_offset_ms=cs.offset_ms,
+            clock_uncertainty_ms=cs.round_trip_ms // 2,
+        )
+    _print(rep.as_dict())
+    return 0 if rep.ok else 2
+
+
+def _cmd_verify_data(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from cryptoquant.core.timeutils import utc_now_ms
+    from cryptoquant.data.verify import flow_vs_kline, realized_volatility
+    from cryptoquant.db.repository import candle_bounds
+
+    factory, _, _, history = _services(cfg)
+    start = _date_ms(args.since)
+    end = _date_ms(args.until) if args.until else utc_now_ms()
+    tfs = sorted(cfg.market.timeframes, key=lambda t: t.ms)
+    out: dict[str, Any] = {"coverage": {}, "confirmed_gaps": {}, "resample": [], "volatility": []}
+    with session_scope(factory) as s:
+        for tf in tfs:
+            b = candle_bounds(s, cfg.market.symbol, tf)
+            out["coverage"][tf.value] = (
+                None if b is None else [ms_to_dt(b[0]).isoformat(), ms_to_dt(b[1]).isoformat()]
+            )
+            out["volatility"].append(realized_volatility(s, cfg.market.symbol, tf, start, end))
+        out["flow_vs_kline"] = flow_vs_kline(s, cfg.market.symbol, start, end)
+    for tf in tfs:
+        out["confirmed_gaps"][tf.value] = [g.as_dict() for g in history.confirmed_gaps(tf)]
+    for fine, coarse in itertools.pairwise(tfs):
+        out["resample"].append(history.check_resample_consistency(fine, coarse, start, end))
+    _print(out)
+    return 0
+
+
+def _cmd_collect(cfg: AppConfig, args: argparse.Namespace) -> int:
+    import asyncio
+    import signal
+
+    from cryptoquant.data.collector import LiveCollector
+
+    factory, client, _, history = _services(cfg)
+    collector = LiveCollector(cfg, factory, client, history)
+
+    async def main() -> Any:
+        loop = asyncio.get_running_loop()
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, collector.stop)
+        return await collector.run(args.duration_seconds)
+
+    stats = asyncio.run(main())
+    spreads = stats.spread_bps_samples
+    _print(
+        {
+            "closed_candles": stats.closed_candles,
+            "candles_inserted": stats.candles_inserted,
+            "agg_trades": stats.agg_trades,
+            "flow_bars_written": stats.flow_bars_written,
+            "book_tickers": stats.book_tickers,
+            "depth_updates": stats.depth_updates,
+            "snapshots_stored": stats.snapshots_stored,
+            "stream_connections": collector.stream.connections,
+            "invalid_messages": collector.stream.invalid_messages,
+            "reconnect_repairs": stats.reconnect_repairs,
+            "spread_bps_max": max(spreads) if spreads else None,
+            "final_heartbeat": collector.heartbeat(),
+        }
+    )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cryptoquant", description=__doc__)
     parser.add_argument("--config", help="YAML config file (default: config/default.yaml)")
@@ -86,6 +275,23 @@ def build_parser() -> argparse.ArgumentParser:
     kill.add_argument("--reason", required=True)
     rel = sub.add_parser("release-kill", help="remove the kill switch")
     rel.add_argument("--i-have-reviewed-the-cause", action="store_true")
+
+    sub.add_parser("market-info", help="live symbol filters, clock offset, book, FX")
+    bf = sub.add_parser("backfill", help="download history (archives + REST), repair gaps")
+    bf.add_argument("--since", required=True, help="UTC date, e.g. 2020-01-01")
+    bf.add_argument("--until", help="UTC date (default: latest closed candle)")
+    bf.add_argument("--timeframes", nargs="+", choices=[t.value for t in Timeframe])
+    bf.add_argument("--no-archive", action="store_true", help="REST only")
+    bff = sub.add_parser("backfill-flow", help="taker-flow bars from aggTrades archives")
+    bff.add_argument("--since", required=True)
+    bff.add_argument("--until", required=True)
+    qr = sub.add_parser("quality-report", help="freshness/completeness gate; exit 2 if not ok")
+    qr.add_argument("--timeframes", nargs="+", choices=[t.value for t in Timeframe])
+    vd = sub.add_parser("verify-data", help="cross-timeframe and flow-vs-kline checks, stats")
+    vd.add_argument("--since", required=True)
+    vd.add_argument("--until")
+    co = sub.add_parser("collect", help="run the live collector")
+    co.add_argument("--duration-seconds", type=float, default=None)
     return parser
 
 
@@ -95,6 +301,12 @@ _COMMANDS = {
     "init-db": _cmd_init_db,
     "kill": _cmd_kill,
     "release-kill": _cmd_release_kill,
+    "market-info": _cmd_market_info,
+    "backfill": _cmd_backfill,
+    "backfill-flow": _cmd_backfill_flow,
+    "quality-report": _cmd_quality_report,
+    "verify-data": _cmd_verify_data,
+    "collect": _cmd_collect,
 }
 
 

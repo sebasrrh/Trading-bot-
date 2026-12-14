@@ -2,8 +2,8 @@
 
 Quantitative research and **paper-trading** system for BTC/USDT spot on Binance.
 
-> **Status: Phase 1 of 10 (foundation).** No market data collection, strategy or model
-> exists yet. Nothing in this project has demonstrated profitability, and nothing will be
+> **Status: Phase 2 of 10 (market data) complete.** Data collection and verification
+> work against live Binance; no strategy or model exists yet. Nothing in this project has demonstrated profitability, and nothing will be
 > claimed without statistically credible out-of-sample and forward-test evidence.
 >
 > **Real-money trading is not implemented.** Even with every live flag set, the safety
@@ -17,6 +17,7 @@ nothing with the TypeScript Tradeboard app at the repository root.
 | Doc | Content |
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data flow, conventions, safety layers, schema, validation method, phase plan |
+| [docs/DATA.md](docs/DATA.md) | Data sources, formats, pitfalls found in real data, gaps, quality gate, live collector |
 | [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) | Data/capital/cost limitations and critique of the strategy hypothesis |
 | [docs/PHASE_LOG.md](docs/PHASE_LOG.md) | What each phase delivered, test results, assumptions, open issues |
 
@@ -55,7 +56,21 @@ cryptoquant init-db                       # create tables (idempotent)
 cryptoquant show-config                   # effective config, secrets masked
 cryptoquant kill --reason "why"           # persistent emergency stop
 cryptoquant release-kill --i-have-reviewed-the-cause
+
+# Market data (public endpoints, no account needed)
+cryptoquant market-info                                   # live filters, spread, depth, USDT/MXN
+cryptoquant backfill --since 2017-08-01 --timeframes 4h 1h 15m
+cryptoquant backfill --since 2024-01-01 --timeframes 5m 1m
+cryptoquant backfill-flow --since 2026-12-01 --until 2026-12-03   # taker flow from trade archives
+cryptoquant verify-data --since 2024-01-01               # cross-checks + descriptive stats
+cryptoquant quality-report                                # exit 0 = data fit for a decision
+cryptoquant collect                                       # live collector (Ctrl-C to stop)
+cryptoquant collect --duration-seconds 600
 ```
+
+Network hosts needed: `data-api.binance.vision`, `data-stream.binance.vision`,
+`data.binance.vision`. A full backfill (15m/1h/4h since 2017, 1m/5m since 2024) takes
+about 10 minutes and roughly 0.5 GB of disk.
 
 ## Tests and checks
 

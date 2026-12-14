@@ -99,7 +99,7 @@ components, so each is testable with synthetic inputs.
 | Mode gate | Paper default. Both flags true or both false → halted. Live requires credentials, an exact confirmation phrase and an implemented adapter (deliberately absent). |
 | Order guard | Re-evaluates safety on every order, so a kill switch applies to the next order. Live orders additionally need a per-order manual confirmation; in this build they always raise. |
 | Kill switch | File in the data dir; survives restarts; released only with an explicit CLI acknowledgement. |
-| Exchange client | Paper mode constructs CCXT without credentials and exposes only public `fetch_*` methods (Phase 2). |
+| Exchange client | Market-data client refuses to start with credentials; CCXT's private base URL points at an unroutable `.invalid` host; only public endpoints are wrapped. |
 | Idempotency | Unique `client_order_id`, `trade_uid`, candle and decision keys. |
 
 ## 6. Database
@@ -137,7 +137,7 @@ number of looks at the holdout is auditable. `macro_observations` stores data vi
 | Phase | Deliverable | Exit criterion |
 |---|---|---|
 | 1 | Skeleton, config, safety, logging, DB, docs, tests | ✅ done |
-| 2 | Binance collector (REST+WS), backfill, gap/dupe/freshness checks, metadata | Real data verified; quality report |
+| 2 | Binance collector (REST+WS), backfill, gap/dupe/freshness checks, metadata | ✅ done (see docs/DATA.md) |
 | 3 | Indicators, regime classifier, rule-based strategies | Truncation tests pass |
 | 4 | Order book/microstructure, liquidity verdict, impact model | Verified on live snapshots |
 | 5 | Backtester, cost model, benchmarks, walk-forward | Benchmarks reproducible |

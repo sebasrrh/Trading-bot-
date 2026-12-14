@@ -5,8 +5,10 @@ Only generic helpers live here; each component owns its specific queries.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
-from typing import Any
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -15,7 +17,19 @@ from sqlalchemy.orm import Session
 
 from cryptoquant.core.timeutils import Timeframe, utc_now_ms
 from cryptoquant.core.types import Candle, RiskEventType, Severity
-from cryptoquant.db.models import CandleRow, RiskEventRow, SystemStateRow
+from cryptoquant.db.models import (
+    CandleRow,
+    DataQualityEventRow,
+    MarketMetadataRow,
+    OrderBookSnapshotRow,
+    RiskEventRow,
+    SystemStateRow,
+    TradeFlowBarRow,
+)
+
+if TYPE_CHECKING:
+    from cryptoquant.data.flow import FlowBar
+    from cryptoquant.data.parsing import MarketMetadata, OrderBookSnapshot
 
 
 def _insert_for(session: Session) -> Any:
@@ -27,48 +41,269 @@ def _insert_for(session: Session) -> Any:
     raise NotImplementedError(f"unsupported dialect {name}")
 
 
-def insert_candles(session: Session, candles: Iterable[Candle], source: str = "rest") -> int:
-    """Insert finalized candles, ignoring ones already stored. Returns rows inserted.
+_CANDLE_KEY = ["exchange", "symbol", "timeframe", "open_time_ms"]
+_CHUNK = 2000
+# Fields compared to detect a candle that changed after we stored it.
+_REVISION_FIELDS = ("open", "high", "low", "close", "volume", "trade_count")
 
-    Conflicting re-deliveries are ignored here; detecting *changed* values for an
-    already-stored candle is the data-quality checker's job (Phase 2).
+
+@dataclass(frozen=True, slots=True)
+class CandleWriteResult:
+    received: int
+    inserted: int
+    duplicates_in_batch: int
+    revisions: int
+
+
+def _candle_dict(c: Candle, source: str, now: int) -> dict[str, Any]:
+    return {
+        "exchange": c.exchange,
+        "symbol": c.symbol,
+        "timeframe": c.timeframe.value,
+        "open_time_ms": c.open_time_ms,
+        "open": c.open,
+        "high": c.high,
+        "low": c.low,
+        "close": c.close,
+        "volume": c.volume,
+        "quote_volume": c.quote_volume,
+        "trade_count": c.trade_count,
+        "taker_buy_base_volume": c.taker_buy_base_volume,
+        "taker_buy_quote_volume": c.taker_buy_quote_volume,
+        "source": source,
+        "ingested_at_ms": now,
+    }
+
+
+def _differs(a: float | int | None, b: float | int | None) -> bool:
+    if a is None or b is None:
+        return a is not b
+    return not math.isclose(float(a), float(b), rel_tol=1e-9, abs_tol=1e-12)
+
+
+def write_candles(
+    session: Session, candles: Iterable[Candle], source: str = "rest"
+) -> CandleWriteResult:
+    """Insert finalized candles idempotently.
+
+    * Duplicates inside the batch are dropped (first wins) and counted.
+    * Candles already stored are not overwritten. If a re-delivered candle DIFFERS from
+      the stored one, a ``candle_revision`` data-quality event is recorded: the stored
+      value is what any earlier decision saw, so it is kept for reproducibility.
     """
     now = utc_now_ms()
-    rows = [
-        {
-            "exchange": c.exchange,
-            "symbol": c.symbol,
-            "timeframe": c.timeframe.value,
-            "open_time_ms": c.open_time_ms,
-            "open": c.open,
-            "high": c.high,
-            "low": c.low,
-            "close": c.close,
-            "volume": c.volume,
-            "quote_volume": c.quote_volume,
-            "trade_count": c.trade_count,
-            "taker_buy_base_volume": c.taker_buy_base_volume,
-            "taker_buy_quote_volume": c.taker_buy_quote_volume,
-            "source": source,
-            "ingested_at_ms": now,
+    batch: dict[tuple[str, str, str, int], Candle] = {}
+    received = 0
+    for c in candles:
+        received += 1
+        batch.setdefault((c.exchange, c.symbol, c.timeframe.value, c.open_time_ms), c)
+    if not batch:
+        return CandleWriteResult(received, 0, 0, 0)
+
+    revisions = 0
+    groups: dict[tuple[str, str, str], list[Candle]] = {}
+    for (ex, sym, tf, _), c in batch.items():
+        groups.setdefault((ex, sym, tf), []).append(c)
+    new_rows: list[dict[str, Any]] = []
+    for (ex, sym, tf), cs in groups.items():
+        lo = min(c.open_time_ms for c in cs)
+        hi = max(c.open_time_ms for c in cs)
+        existing = {
+            r.open_time_ms: r
+            for r in session.execute(
+                select(CandleRow).where(
+                    CandleRow.exchange == ex,
+                    CandleRow.symbol == sym,
+                    CandleRow.timeframe == tf,
+                    CandleRow.open_time_ms.between(lo, hi),
+                )
+            ).scalars()
         }
-        for c in candles
-    ]
-    if not rows:
-        return 0
-    insert = _insert_for(session)
+        for c in cs:
+            old = existing.get(c.open_time_ms)
+            if old is None:
+                new_rows.append(_candle_dict(c, source, now))
+                continue
+            changed = [f for f in _REVISION_FIELDS if _differs(getattr(old, f), getattr(c, f))]
+            if changed:
+                revisions += 1
+                record_data_quality_event(
+                    session,
+                    "candle_revision",
+                    source=source,
+                    symbol=sym,
+                    timeframe=tf,
+                    details={
+                        "open_time_ms": c.open_time_ms,
+                        "fields": changed,
+                        "stored": {f: getattr(old, f) for f in changed},
+                        "received": {f: getattr(c, f) for f in changed},
+                    },
+                )
     inserted = 0
-    # Row-wise statements give an exact inserted count on every backend.
-    for row in rows:
-        stmt = (
-            insert(CandleRow)
-            .values(**row)
-            .on_conflict_do_nothing(
-                index_elements=["exchange", "symbol", "timeframe", "open_time_ms"]
-            )
+    insert = _insert_for(session)
+    for i in range(0, len(new_rows), _CHUNK):
+        chunk = new_rows[i : i + _CHUNK]
+        stmt = insert(CandleRow).on_conflict_do_nothing(index_elements=_CANDLE_KEY)
+        # Core execution on the session's connection (same transaction) exposes an
+        # exact rowcount for executemany; ON CONFLICT DO NOTHING rows count as 0.
+        result = session.connection().execute(stmt, chunk)
+        inserted += max(result.rowcount, 0)
+    return CandleWriteResult(received, inserted, received - len(batch), revisions)
+
+
+def insert_candles(session: Session, candles: Iterable[Candle], source: str = "rest") -> int:
+    """Backwards-compatible wrapper returning only the number of rows inserted."""
+    return write_candles(session, candles, source).inserted
+
+
+def candle_open_times(
+    session: Session, symbol: str, timeframe: Timeframe, start_ms: int, end_ms: int
+) -> list[int]:
+    stmt = (
+        select(CandleRow.open_time_ms)
+        .where(
+            CandleRow.symbol == symbol,
+            CandleRow.timeframe == timeframe.value,
+            CandleRow.open_time_ms.between(start_ms, end_ms),
         )
-        inserted += session.execute(stmt).rowcount or 0  # type: ignore[attr-defined]
-    return inserted
+        .order_by(CandleRow.open_time_ms)
+    )
+    return [int(x) for x in session.execute(stmt).scalars()]
+
+
+def candle_bounds(session: Session, symbol: str, timeframe: Timeframe) -> tuple[int, int] | None:
+    stmt = select(func.min(CandleRow.open_time_ms), func.max(CandleRow.open_time_ms)).where(
+        CandleRow.symbol == symbol, CandleRow.timeframe == timeframe.value
+    )
+    lo, hi = session.execute(stmt).one()
+    return None if lo is None else (int(lo), int(hi))
+
+
+def load_candles(
+    session: Session, symbol: str, timeframe: Timeframe, start_ms: int, end_ms: int
+) -> list[CandleRow]:
+    stmt = (
+        select(CandleRow)
+        .where(
+            CandleRow.symbol == symbol,
+            CandleRow.timeframe == timeframe.value,
+            CandleRow.open_time_ms.between(start_ms, end_ms),
+        )
+        .order_by(CandleRow.open_time_ms)
+    )
+    return list(session.execute(stmt).scalars())
+
+
+def record_data_quality_event(
+    session: Session,
+    issue: str,
+    *,
+    source: str,
+    symbol: str | None = None,
+    timeframe: str | None = None,
+    details: dict[str, Any] | None = None,
+) -> None:
+    session.add(
+        DataQualityEventRow(
+            ts_ms=utc_now_ms(),
+            source=source,
+            symbol=symbol,
+            timeframe=timeframe,
+            issue=issue,
+            details=details or {},
+        )
+    )
+
+
+def write_flow_bars(
+    session: Session, bars: Iterable[FlowBar], *, exchange: str, symbol: str, interval: str
+) -> int:
+    """Upsert flow bars. A complete bar replaces an incomplete one, never the reverse."""
+    insert = _insert_for(session)
+    n = 0
+    for b in bars:
+        values = {
+            "exchange": exchange,
+            "symbol": symbol,
+            "interval": interval,
+            "bucket_start_ms": b.bucket_start_ms,
+            "taker_buy_base": b.taker_buy_base,
+            "taker_sell_base": b.taker_sell_base,
+            "taker_buy_quote": b.taker_buy_quote,
+            "taker_sell_quote": b.taker_sell_quote,
+            "trade_count": b.trade_count,
+            "first_trade_id": b.first_agg_id,
+            "last_trade_id": b.last_agg_id,
+            "complete": b.complete,
+        }
+        stmt = insert(TradeFlowBarRow).values(**values)
+        update = {
+            k: stmt.excluded[k]
+            for k in values
+            if k not in ("exchange", "symbol", "interval", "bucket_start_ms")
+        }
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["exchange", "symbol", "interval", "bucket_start_ms"],
+            set_=update,
+            where=TradeFlowBarRow.complete.is_(False),
+        )
+        n += max(session.execute(stmt).rowcount or 0, 0)  # type: ignore[attr-defined]
+    return n
+
+
+def write_orderbook_snapshot(
+    session: Session, ob: OrderBookSnapshot, *, exchange: str, band_bps: float, levels: int
+) -> None:
+    bid_d, ask_d = ob.depth_quote_within(band_bps)
+    stmt = (
+        _insert_for(session)(OrderBookSnapshotRow)
+        .values(
+            exchange=exchange,
+            symbol=ob.symbol,
+            exchange_ts_ms=None,
+            local_ts_ms=ob.local_ts_ms,
+            last_update_id=ob.last_update_id,
+            best_bid=ob.best_bid,
+            best_ask=ob.best_ask,
+            spread_bps=ob.spread_bps,
+            bid_depth_quote=bid_d,
+            ask_depth_quote=ask_d,
+            imbalance=ob.imbalance(levels),
+            bids=[[lv.price, lv.qty] for lv in ob.bids[:levels]],
+            asks=[[lv.price, lv.qty] for lv in ob.asks[:levels]],
+        )
+        .on_conflict_do_nothing(index_elements=["exchange", "symbol", "local_ts_ms"])
+    )
+    session.execute(stmt)
+
+
+def write_market_metadata(
+    session: Session,
+    meta: MarketMetadata,
+    *,
+    exchange: str,
+    symbol: str,
+    maker_fee_bps: float | None,
+    taker_fee_bps: float | None,
+) -> None:
+    session.add(
+        MarketMetadataRow(
+            exchange=exchange,
+            symbol=symbol,
+            fetched_at_ms=utc_now_ms(),
+            status=meta.status,
+            tick_size=meta.tick_size,
+            step_size=meta.step_size,
+            min_qty=meta.min_qty,
+            max_qty=meta.max_qty,
+            min_notional=meta.min_notional,
+            max_notional=meta.max_notional,
+            maker_fee_bps=maker_fee_bps,
+            taker_fee_bps=taker_fee_bps,
+            raw=meta.raw,
+        )
+    )
 
 
 def count_candles(session: Session, symbol: str, timeframe: Timeframe) -> int:
