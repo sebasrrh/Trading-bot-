@@ -1,0 +1,135 @@
+# cryptoquant default configuration.
+#
+# Every numeric threshold below is a RESEARCH HYPOTHESIS, not a value known to
+# be profitable. Thresholds are revisited only through the validation process in
+# docs/ARCHITECTURE.md (walk-forward + untouched test), never because a single
+# trade won or lost.
+#
+# Secrets and the execution-mode flags are NOT allowed in this file; they come
+# from the environment (.env). The loader rejects them here.
+
+account:
+  initial_capital: 500
+  initial_capital_currency: MXN
+  quote_currency: USDT
+  # Placeholder FX rate used to convert the MXN capital into USDT until a live
+  # FX source is wired in (Phase 2). Must be refreshed before any comparison of
+  # results in MXN. P&L is reported in USDT and in MXN separately.
+  mxn_per_quote: 18.0
+
+market:
+  exchange: binance
+  symbol: BTC/USDT
+  market_type: spot
+  timeframes: ["1m", "5m", "15m", "1h", "4h"]
+  decision_timeframe: "15m"
+
+data:
+  # A candle is treated as final only once now >= close + grace.
+  candle_close_grace_seconds: 3
+  # Data is stale if the newest closed candle is older than this many bars.
+  max_candle_lag_bars: 1.5
+  orderbook_max_age_seconds: 5
+  orderbook_depth_levels: 20
+  # EMA-200 on 4h needs warm-up; fewer bars than this means NO TRADE.
+  min_history_bars: 400
+  rest:
+    max_retries: 6
+    backoff_base_seconds: 1.0
+    backoff_max_seconds: 60.0
+    request_timeout_seconds: 10.0
+
+liquidity:
+  max_spread_bps: 5.0
+  # Depth is summed per side within this distance of the mid price.
+  depth_band_bps: 10.0
+  min_depth_quote: 25000.0
+  # Our order may consume at most this fraction of displayed depth in the band.
+  max_participation_of_depth: 0.01
+  max_slippage_bps: 5.0
+
+costs:
+  # Binance spot base-tier fees, to be overwritten by fetched/verified values.
+  # Limit orders are NOT assumed to be maker fills: the simulator decides the
+  # liquidity role from how the fill actually happened.
+  taker_fee_bps: 10.0
+  maker_fee_bps: 10.0
+  base_slippage_bps: 1.0
+  latency_ms: 250
+  # Sensitivity analysis multipliers applied in backtests.
+  fee_stress_multipliers: [1.0, 1.5, 2.0]
+  slippage_stress_multipliers: [1.0, 2.0, 4.0]
+
+risk:
+  risk_per_trade_pct: 0.5
+  max_exposure_pct: 100.0
+  max_open_positions: 1
+  max_daily_loss_pct: 2.0
+  max_drawdown_pct: 10.0
+  max_consecutive_losses: 4
+  # A loss larger than this multiple of planned risk (e.g. gap through stop)
+  # triggers a cooldown.
+  abnormal_loss_r_multiple: 1.5
+  cooldown_minutes: 240
+  min_reward_to_risk: 1.5
+  trailing_stop_enabled: false
+  trailing_stop_atr_multiple: 2.0
+  # Invariants. Present so they are visible; any other value is rejected.
+  leverage: 1
+  allow_short: false
+  allow_averaging_down: false
+  allow_martingale: false
+  allow_size_up_to_exchange_minimum: false
+
+decision:
+  min_expected_net_return_bps: 10.0
+  min_calibrated_probability: 0.55
+  # Model must have been validated out-of-sample to drive decisions.
+  require_validated_model: true
+
+strategy:
+  primary: mtf_trend_momentum_orderflow
+  experimental: [mean_reversion]
+
+ml:
+  random_seed: 42
+  # Label horizon in decision-timeframe bars (16 x 15m = 4h).
+  label_horizon_bars: 16
+  # Embargo after each training fold; must be >= label horizon to avoid leakage.
+  embargo_bars: 16
+  validation_fraction: 0.2
+  test_fraction: 0.2
+  walk_forward_folds: 5
+
+news:
+  enabled: false
+  llm_provider: none
+  llm_model: null
+  dedup_similarity_threshold: 0.85
+  # Historical news is excluded from backtests unless point-in-time data with
+  # verifiable publication timestamps exists for the whole test window.
+  use_in_backtests: false
+
+providers:
+  coinglass: { enabled: false }
+  coingecko: { enabled: false }
+  cryptopanic: { enabled: false }
+  fred: { enabled: false }
+
+paths:
+  data_dir: data
+  models_subdir: models
+  kill_switch_file: KILL_SWITCH
+
+database:
+  # {data_dir} is replaced with the resolved data directory.
+  url: "sqlite:///{data_dir}/cryptoquant.db"
+  echo: false
+
+logging:
+  level: INFO
+  json: true
+  # Relative to data_dir. null disables file logging.
+  file: logs/cryptoquant.log
+  max_bytes: 10485760
+  backup_count: 5

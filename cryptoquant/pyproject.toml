@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cryptoquant"
+version = "0.1.0"
+description = "Paper-trading-first quantitative research and trading system for BTC/USDT spot."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+  "pydantic>=2.8,<3",
+  "PyYAML>=6.0",
+  "python-dotenv>=1.0",
+  "SQLAlchemy>=2.0.30,<3",
+  "numpy>=2.0",
+  "pandas>=2.2",
+  "scipy>=1.13",
+  "ccxt>=4.4",
+  "requests>=2.32",
+  "websockets>=13",
+  "APScheduler>=3.10,<4",
+  "joblib>=1.4",
+]
+
+[project.optional-dependencies]
+ml = ["scikit-learn>=1.5", "lightgbm>=4.5", "xgboost>=2.1"]
+dashboard = ["streamlit>=1.38", "plotly>=5.22"]
+dev = ["pytest>=8.3", "pytest-cov>=5.0", "ruff>=0.6", "mypy>=1.11", "types-PyYAML", "types-requests"]
+
+[project.scripts]
+cryptoquant = "cryptoquant.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers -m 'not network'"
+markers = [
+  "network: needs live access to market-data providers (deselected by default; run with -m network)",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "N", "SIM", "RUF", "DTZ", "PL"]
+ignore = ["PLR0913", "PLR2004", "PLR0911", "PLR0912"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+mypy_path = "src"
+packages = ["cryptoquant"]
+
+[[tool.mypy.overrides]]
+module = ["ccxt.*", "lightgbm.*", "xgboost.*", "sklearn.*", "joblib.*", "apscheduler.*"]
+ignore_missing_imports = true

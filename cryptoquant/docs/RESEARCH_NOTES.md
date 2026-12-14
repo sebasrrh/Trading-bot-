@@ -1,0 +1,148 @@
+# Research notes: limitations and hypothesis critique
+
+Written before any strategy code. These are the problems the system has to overcome. If
+the numbers below turn out to be wrong once real data is measured (Phase 2), this file is
+updated; it is not a claim about results.
+
+Figures marked **(verify)** are values I'm reasonably confident about but haven't checked
+against the live API from this environment yet. Phase 2 replaces them with fetched values.
+
+---
+
+## 1. Data limitations
+
+### 1.1 Network access in the development environment
+The development container used for Phase 1 cannot reach `api.binance.com`, CoinGecko,
+CoinGlass, CryptoPanic or FRED (blocked by its network policy). Phase 1 needs no market
+data. **Phase 2 cannot verify real data quality until those hosts are allowed**, or the
+collector is run on a machine with normal internet access.
+
+### 1.2 Binance geography and endpoints
+* `api.binance.com` refuses requests from some jurisdictions (e.g. the US, with HTTP 451)
+  **(verify)**. Binance also documents `data-api.binance.vision` as a public-market-data-only
+  endpoint, and `data.binance.vision` as bulk historical archives (klines, aggTrades) with
+  checksums. The collector will support all three, and the bulk archives are the preferred
+  source for multi-year backfill: they are faster and avoid REST rate limits.
+* Weight-based rate limits are enforced through CCXT's limiter plus our own backoff.
+
+### 1.3 What history does and does not exist
+| Data | Historical availability | Consequence |
+|---|---|---|
+| OHLCV 1m–4h | Full history (REST + archives) | Usable for backtests |
+| Taker buy volume per candle | Included in Binance klines | Historical CVD **proxy** is available |
+| Aggregated trades | Full history (archives) | Exact taker flow / CVD backtestable |
+| Order book depth / imbalance | **Not available historically** from Binance | Cannot be backtested; must be collected forward |
+| Funding rate (perps) | Long history (public futures API) **(verify)** | Usable as a feature |
+| Open interest history | Public Binance endpoint limited to a recent window (~30 days) **(verify)**; longer history needs CoinGlass (plan-dependent) | Likely excluded from long backtests |
+| Liquidations | Live stream only on Binance; history via paid providers | Forward-only unless a provider is available |
+| News | CryptoPanic history depends on plan; LLM labels are not point-in-time (below) | Excluded from backtests |
+| Macro (FRED) | Full, but revised | Use ALFRED vintages (`realtime_start`) only |
+
+**Implication:** the ML model trained on history can only use features that exist in
+history. Order-book features start as **execution filters** (spread, depth, slippage
+gates on live data) and become model features only after enough forward data has been
+collected to train and validate on it, probably months.
+
+### 1.4 LLM news labels and lookahead
+An LLM classifying a 2023 headline today already "knows" what happened after it. Its
+sentiment labels on historical news are contaminated by hindsight and cannot be used to
+evaluate a news signal historically. News will be evaluated **forward only**, with labels
+produced at collection time and stored with that timestamp (`news.use_in_backtests: false`).
+
+---
+
+## 2. Capital and exchange-constraint limitations
+
+Initial capital: 500 MXN ≈ **27.8 USDT** at the placeholder rate of 18 MXN/USDT.
+
+Assumed BTC/USDT filters **(verify)**: min notional 5 USDT, quantity step 0.00001 BTC.
+
+With risk per trade `r` and stop distance `s` (as a fraction of price), notional = `r·E / s`:
+
+| Risk/trade | Risk (USDT) | Smallest stop (notional ≤ equity) | Largest stop (notional ≥ 5 USDT) |
+|---|---|---|---|
+| 0.5% | 0.139 | 0.50% | 2.78% |
+| 1.0% | 0.278 | 1.00% | 5.56% |
+
+* Stops tighter than the left column would need more than 100% exposure, so the size gets
+  capped and the real risk is lower than planned. Stops wider than the right column are
+  below the exchange minimum, so **NO TRADE** (we never size up to meet minimums).
+* Quantity granularity matters at this size: one 0.00001 BTC step is worth `0.00001·P`.
+  At a hypothetical P = 100,000 USDT that is 1 USDT, about 3.6% of equity, so rounding
+  can change realized risk noticeably. Sizing rounds *down* and re-checks risk.
+* Absolute P&L will be cents per trade. The value of this phase is validating the process,
+  not the income.
+* FX: the account is in MXN but trades are in USDT. P&L in MXN includes USD/MXN moves and
+  USDT peg risk; both currencies are reported separately.
+
+---
+
+## 3. Cost hurdle versus volatility (the central quantitative problem)
+
+* Binance spot base-tier fee: 0.10% maker and taker **(verify)**, i.e. ~**20 bps round trip**
+  with taker execution, before spread and slippage. BTC/USDT spread is usually tiny (often
+  around 1 tick), so fees dominate.
+* Illustrative volatility: at ~50% annualized BTC volatility, one-period σ is roughly
+  27 bps per 15m, 54 bps per 1h and 108 bps per 4h (σ·√(Δt), assuming i.i.d. returns,
+  which isn't true but gives the scale). Phase 2 measures the real figures.
+* Round-trip costs therefore equal **~0.75σ of a 15m bar** but only **~0.2σ over 4h**.
+
+**Implications:**
+1. A 15m *signal* timeframe is fine, but the *holding horizon* has to be hours, not bars,
+   for costs to be a small fraction of the expected move. Initial label horizon: 16 bars (4h).
+2. Targets well below ~3× round-trip costs are not considered.
+3. Maker-only entries would save little at base tier (same fee) and add adverse selection;
+   limit orders are simulated honestly: filled only when price trades through, and
+   classified maker/taker by how the fill actually happened.
+4. Higher fee tiers or BNB fee discounts **(verify)** are configuration changes, not
+   assumptions.
+
+---
+
+## 4. Critique of the primary hypothesis
+
+*Multi-timeframe trend following + momentum confirmation + order-flow validation.*
+
+| Element | Concern | Plan |
+|---|---|---|
+| 4h EMA 50/200 | Very slow: 200×4h ≈ 33 days. A regime filter, not a timing signal. Crossovers lag turning points by weeks. | Use as a regime state; measure how much it changes conditional returns. |
+| RSI, MACD, EMA distances | All are smoothed transforms of past returns; highly collinear. Several together add apparent confirmation but little independent information. | Feature clustering; ML gets returns/vol-normalized momentum at several horizons; oscillators are kept only if they add out-of-sample value. |
+| ADX | Lagging and not directional. | Kept as a trend-strength state; tested by ablation. |
+| VWAP | Crypto trades 24/7, so the session anchor is arbitrary. | UTC-day anchored and rolling VWAP, both tested; choice documented. |
+| Relative volume | Volume spikes coincide with volatility, so it may proxy for volatility rather than direction. | Test conditional on volatility. |
+| Order flow (OBI/OFI) | Microstructure literature finds strong *contemporaneous* links between order-flow imbalance and price changes, with predictive power concentrated at very short horizons (seconds to minutes). At a 4h holding horizon the edge is likely small. | Primary role: execution timing and veto. Model feature only after forward validation. |
+| Intraday momentum in BTC | Evidence for time-series momentum in crypto is stronger at daily-to-weekly horizons; intraday effects are smaller and easily consumed by a 20 bps round trip. | The no-trade and buy-and-hold benchmarks are serious competitors; expect the system to trade rarely. |
+| Many confirmations | Each extra AND condition cuts the trade count; with few trades nothing is statistically detectable. | Track trade count per variant; prefer fewer, independent conditions. |
+
+### Mean reversion
+Run as a separate strategy with its own ledger and metrics. It's the opposite bet to trend
+following, so combining their signals would mostly cancel. Compared side by side, by regime.
+
+---
+
+## 5. Statistical power (how long before anything can be claimed)
+
+To show mean per-trade return μ is above zero at t ≈ 2 with per-trade standard deviation σ,
+we need about n ≈ (2σ/μ)² trades. With σ = 100 bps and μ = 10 bps net, **n ≈ 400 trades**.
+A selective strategy taking a few trades per week needs **one to two years** of forward
+paper trading for that test. Backtests can reach n faster but suffer from multiple testing.
+
+Mitigations:
+* Count every configuration ever evaluated; report a deflated Sharpe ratio.
+* Holdout accessed rarely, with every access recorded (`holdout_access`).
+* Prefer strategies whose edge is visible across regimes and cost-stress levels over the
+  highest backtest return.
+* Use the probability calibration and per-prediction outcomes (many more observations than
+  trades) as earlier evidence of model quality.
+
+---
+
+## 6. Other risks to the hypothesis
+
+* **Regime non-stationarity:** BTC microstructure and participants change (ETFs, venue
+  shifts, fee changes). Walk-forward and drift monitoring address this; nothing removes it.
+* **Survivorship and venue risk:** a single venue and a single stablecoin quote. USDT
+  depeg or exchange outage are tail risks to record, not model away.
+* **Simulation optimism:** paper fills ignore queue position and our own market impact is
+  tiny at this size, but the latency and adverse-selection assumptions still need checking
+  against live order book data (Phase 7 compares predicted vs "would-have" fills).

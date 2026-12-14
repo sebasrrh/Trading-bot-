@@ -9,6 +9,9 @@ each other in paper trading. **No real money. Ever.** (See non-goals in
 > specification and the empty package skeleton. Implementation follows the
 > phases in [docs/10-roadmap.md](docs/10-roadmap.md).
 
+> **Also in this repo:** [`cryptoquant/`](cryptoquant/README.md), a separate Python
+> paper-trading research system for BTC/USDT. It shares no code with Tradeboard.
+
 ## The stack (decided)
 
 | Concern | Choice |

@@ -1,0 +1,412 @@
+"""Configuration loading and validation.
+
+Sources, in order:
+
+1. ``config/default.yaml`` (or ``CQ_CONFIG_FILE``): all tunable, non-secret parameters.
+2. Optional ``CQ_CONFIG_OVERRIDE`` YAML, deep-merged on top.
+3. Environment variables (and ``.env``): execution-mode flags and secrets ONLY.
+
+Design rules enforced here:
+
+* Unknown keys are errors (typos must not silently fall back to defaults).
+* Secrets and execution-mode flags are rejected if they appear in YAML.
+* Safety invariants (no leverage, no shorting, no averaging down, no martingale,
+  no up-sizing to meet exchange minimums) are typed as literals: any other value
+  fails validation and the system does not start.
+* Malformed boolean env values are errors, not "probably false".
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any, Literal
+
+import yaml
+from dotenv import dotenv_values
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, model_validator
+
+from cryptoquant.core.errors import ConfigError
+from cryptoquant.core.timeutils import Timeframe
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "default.yaml"
+
+_FORBIDDEN_YAML_KEY_FRAGMENTS = (
+    "secret",
+    "api_key",
+    "apikey",
+    "password",
+    "passphrase",
+    "auth_token",
+    "private_key",
+)
+_ENV_ONLY_KEYS = ("paper_trading", "live_trading_enabled", "live_trading_confirmation")
+_BINANCE_DEPTH_LIMITS = frozenset({5, 10, 20, 50, 100, 500, 1000, 5000})
+
+
+class _Section(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class AccountConfig(_Section):
+    initial_capital: float = Field(gt=0)
+    initial_capital_currency: str = "MXN"
+    quote_currency: str = "USDT"
+    mxn_per_quote: float = Field(gt=0)
+
+    @property
+    def initial_capital_quote(self) -> float:
+        """Initial capital converted to the quote currency using the configured FX rate."""
+        if self.initial_capital_currency == self.quote_currency:
+            return self.initial_capital
+        return self.initial_capital / self.mxn_per_quote
+
+
+class MarketConfig(_Section):
+    exchange: Literal["binance"] = "binance"
+    symbol: str = "BTC/USDT"
+    market_type: Literal["spot"] = "spot"
+    timeframes: tuple[Timeframe, ...] = tuple(Timeframe)
+    decision_timeframe: Timeframe = Timeframe.M15
+
+    @model_validator(mode="after")
+    def _check(self) -> MarketConfig:
+        base, sep, quote = self.symbol.partition("/")
+        if not (sep and base and quote):
+            raise ValueError(f"symbol must look like BASE/QUOTE, got {self.symbol!r}")
+        if self.decision_timeframe not in self.timeframes:
+            raise ValueError("decision_timeframe must be one of the collected timeframes")
+        if len(set(self.timeframes)) != len(self.timeframes):
+            raise ValueError("duplicate timeframes")
+        return self
+
+
+class RestConfig(_Section):
+    max_retries: int = Field(6, ge=0, le=20)
+    backoff_base_seconds: float = Field(1.0, gt=0)
+    backoff_max_seconds: float = Field(60.0, gt=0)
+    request_timeout_seconds: float = Field(10.0, gt=0, le=120)
+
+
+class DataConfig(_Section):
+    candle_close_grace_seconds: float = Field(3.0, ge=0, le=60)
+    max_candle_lag_bars: float = Field(1.5, gt=0, le=10)
+    orderbook_max_age_seconds: float = Field(5.0, gt=0, le=300)
+    orderbook_depth_levels: int = 20
+    min_history_bars: int = Field(400, ge=50)
+    rest: RestConfig = RestConfig()
+
+    @model_validator(mode="after")
+    def _check(self) -> DataConfig:
+        if self.orderbook_depth_levels not in _BINANCE_DEPTH_LIMITS:
+            raise ValueError(
+                f"orderbook_depth_levels must be one of {sorted(_BINANCE_DEPTH_LIMITS)}"
+            )
+        return self
+
+
+class LiquidityConfig(_Section):
+    max_spread_bps: float = Field(gt=0)
+    depth_band_bps: float = Field(gt=0)
+    min_depth_quote: float = Field(ge=0)
+    max_participation_of_depth: float = Field(gt=0, le=1)
+    max_slippage_bps: float = Field(gt=0)
+
+
+class CostConfig(_Section):
+    taker_fee_bps: float = Field(ge=0)
+    maker_fee_bps: float = Field(ge=0)
+    base_slippage_bps: float = Field(ge=0)
+    latency_ms: int = Field(ge=0)
+    fee_stress_multipliers: tuple[float, ...] = (1.0, 1.5, 2.0)
+    slippage_stress_multipliers: tuple[float, ...] = (1.0, 2.0, 4.0)
+
+    @property
+    def round_trip_taker_bps(self) -> float:
+        return 2 * self.taker_fee_bps
+
+
+class RiskConfig(_Section):
+    risk_per_trade_pct: float = Field(gt=0, le=2.0)
+    max_exposure_pct: float = Field(gt=0, le=100.0)
+    max_open_positions: int = Field(1, ge=1, le=3)
+    max_daily_loss_pct: float = Field(gt=0, le=10.0)
+    max_drawdown_pct: float = Field(gt=0, le=50.0)
+    max_consecutive_losses: int = Field(ge=1, le=20)
+    abnormal_loss_r_multiple: float = Field(gt=1.0)
+    cooldown_minutes: int = Field(ge=0)
+    min_reward_to_risk: float = Field(ge=1.0)
+    trailing_stop_enabled: bool = False
+    trailing_stop_atr_multiple: float = Field(2.0, gt=0)
+    # Invariants: typed as literals so any other value is a validation error.
+    leverage: Literal[1] = 1
+    allow_short: Literal[False] = False
+    allow_averaging_down: Literal[False] = False
+    allow_martingale: Literal[False] = False
+    allow_size_up_to_exchange_minimum: Literal[False] = False
+
+    @model_validator(mode="after")
+    def _check(self) -> RiskConfig:
+        if self.risk_per_trade_pct >= self.max_daily_loss_pct:
+            raise ValueError("risk_per_trade_pct must be below max_daily_loss_pct")
+        if self.max_daily_loss_pct > self.max_drawdown_pct:
+            raise ValueError("max_daily_loss_pct must not exceed max_drawdown_pct")
+        return self
+
+
+class DecisionConfig(_Section):
+    min_expected_net_return_bps: float = Field(ge=0)
+    min_calibrated_probability: float = Field(gt=0.5, lt=1.0)
+    require_validated_model: bool = True
+
+
+class StrategyConfig(_Section):
+    primary: str
+    experimental: tuple[str, ...] = ()
+
+
+class MLConfig(_Section):
+    random_seed: int = 42
+    label_horizon_bars: int = Field(ge=1)
+    embargo_bars: int = Field(ge=0)
+    validation_fraction: float = Field(gt=0, lt=0.5)
+    test_fraction: float = Field(gt=0, lt=0.5)
+    walk_forward_folds: int = Field(ge=2, le=50)
+
+    @model_validator(mode="after")
+    def _check(self) -> MLConfig:
+        if self.embargo_bars < self.label_horizon_bars:
+            raise ValueError(
+                "embargo_bars must be >= label_horizon_bars, otherwise training labels "
+                "overlap the evaluation window (leakage)"
+            )
+        if self.validation_fraction + self.test_fraction >= 0.8:
+            raise ValueError("validation_fraction + test_fraction leave too little training data")
+        return self
+
+
+class NewsConfig(_Section):
+    enabled: bool = False
+    llm_provider: Literal["none", "anthropic"] = "none"
+    llm_model: str | None = None
+    dedup_similarity_threshold: float = Field(0.85, gt=0, le=1)
+    use_in_backtests: bool = False
+
+    @model_validator(mode="after")
+    def _check(self) -> NewsConfig:
+        if self.llm_provider != "none" and not self.llm_model:
+            raise ValueError("llm_model is required when llm_provider is set")
+        return self
+
+
+class ProviderToggle(_Section):
+    enabled: bool = False
+
+
+class ProvidersConfig(_Section):
+    coinglass: ProviderToggle = ProviderToggle()
+    coingecko: ProviderToggle = ProviderToggle()
+    cryptopanic: ProviderToggle = ProviderToggle()
+    fred: ProviderToggle = ProviderToggle()
+
+
+class PathsConfig(_Section):
+    data_dir: Path = Path("data")
+    models_subdir: str = "models"
+    kill_switch_file: str = "KILL_SWITCH"
+
+    @property
+    def models_dir(self) -> Path:
+        return self.data_dir / self.models_subdir
+
+    @property
+    def kill_switch_path(self) -> Path:
+        return self.data_dir / self.kill_switch_file
+
+
+class DatabaseConfig(_Section):
+    url: str
+    echo: bool = False
+
+
+class LoggingConfig(_Section):
+    level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+    json_format: bool = Field(True, alias="json")
+    file: str | None = "logs/cryptoquant.log"
+    max_bytes: int = Field(10 * 1024 * 1024, gt=0)
+    backup_count: int = Field(5, ge=0)
+
+    model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
+
+
+class EnvSettings(_Section):
+    """Execution flags and secrets. Populated from the environment only."""
+
+    paper_trading: bool = True
+    live_trading_enabled: bool = False
+    live_trading_confirmation: SecretStr | None = None
+    binance_api_key: SecretStr | None = None
+    binance_api_secret: SecretStr | None = None
+    coinglass_api_key: SecretStr | None = None
+    cryptopanic_auth_token: SecretStr | None = None
+    fred_api_key: SecretStr | None = None
+    anthropic_api_key: SecretStr | None = None
+
+    @property
+    def has_exchange_credentials(self) -> bool:
+        return self.binance_api_key is not None and self.binance_api_secret is not None
+
+    def secret_values(self) -> list[str]:
+        """Plain secret values, used only to redact them from logs."""
+        out: list[str] = []
+        for name in type(self).model_fields:
+            value = getattr(self, name)
+            if isinstance(value, SecretStr):
+                out.append(value.get_secret_value())
+        return out
+
+
+class AppConfig(_Section):
+    account: AccountConfig
+    market: MarketConfig
+    data: DataConfig
+    liquidity: LiquidityConfig
+    costs: CostConfig
+    risk: RiskConfig
+    decision: DecisionConfig
+    strategy: StrategyConfig
+    ml: MLConfig
+    news: NewsConfig
+    providers: ProvidersConfig
+    paths: PathsConfig
+    database: DatabaseConfig
+    logging: LoggingConfig
+    env: EnvSettings = EnvSettings()
+
+
+# --------------------------------------------------------------------------- loading
+
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def parse_bool(name: str, value: str | None, default: bool) -> bool:
+    """Strict boolean parsing. Unrecognised values abort startup (fail closed)."""
+    if value is None or value.strip() == "":
+        return default
+    v = value.strip().lower()
+    if v in _TRUE:
+        return True
+    if v in _FALSE:
+        return False
+    raise ConfigError(f"{name}={value!r} is not a valid boolean (use true/false)")
+
+
+def _secret(env: Mapping[str, str | None], name: str) -> SecretStr | None:
+    value = env.get(name)
+    if value is None or value.strip() == "":
+        return None
+    return SecretStr(value.strip())
+
+
+def load_env_settings(env: Mapping[str, str | None]) -> EnvSettings:
+    return EnvSettings(
+        paper_trading=parse_bool("PAPER_TRADING", env.get("PAPER_TRADING"), True),
+        live_trading_enabled=parse_bool(
+            "LIVE_TRADING_ENABLED", env.get("LIVE_TRADING_ENABLED"), False
+        ),
+        live_trading_confirmation=_secret(env, "LIVE_TRADING_CONFIRMATION"),
+        binance_api_key=_secret(env, "BINANCE_API_KEY"),
+        binance_api_secret=_secret(env, "BINANCE_API_SECRET"),
+        coinglass_api_key=_secret(env, "COINGLASS_API_KEY"),
+        cryptopanic_auth_token=_secret(env, "CRYPTOPANIC_AUTH_TOKEN"),
+        fred_api_key=_secret(env, "FRED_API_KEY"),
+        anthropic_api_key=_secret(env, "ANTHROPIC_API_KEY"),
+    )
+
+
+def _check_yaml_keys(node: Any, path: str = "") -> None:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            k = str(key).lower()
+            here = f"{path}.{key}" if path else str(key)
+            if any(f in k for f in _FORBIDDEN_YAML_KEY_FRAGMENTS):
+                raise ConfigError(f"secret-like key {here!r} found in YAML; use the environment")
+            if k in _ENV_ONLY_KEYS:
+                raise ConfigError(
+                    f"{here!r} is an execution-mode flag and may only be set via environment"
+                )
+            _check_yaml_keys(value, here)
+    elif isinstance(node, list):
+        for i, item in enumerate(node):
+            _check_yaml_keys(item, f"{path}[{i}]")
+
+
+def _read_yaml(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        raise ConfigError(f"config file not found: {path}")
+    with path.open(encoding="utf-8") as fh:
+        data = yaml.safe_load(fh) or {}
+    if not isinstance(data, dict):
+        raise ConfigError(f"config file {path} must contain a mapping at top level")
+    return data
+
+
+def _deep_merge(base: dict[str, Any], override: Mapping[str, Any]) -> dict[str, Any]:
+    out = dict(base)
+    for key, value in override.items():
+        if isinstance(value, Mapping) and isinstance(out.get(key), dict):
+            out[key] = _deep_merge(out[key], value)
+        else:
+            out[key] = value
+    return out
+
+
+def _resolve(path_value: str | Path, root: Path) -> Path:
+    p = Path(path_value).expanduser()
+    return p if p.is_absolute() else (root / p).resolve()
+
+
+def load_config(
+    config_path: str | Path | None = None,
+    env: Mapping[str, str | None] | None = None,
+    *,
+    use_dotenv: bool = True,
+) -> AppConfig:
+    """Load, merge and validate configuration. Raises ``ConfigError`` on any problem.
+
+    ``env`` defaults to ``os.environ`` merged over ``.env`` (real environment wins).
+    Pass an explicit mapping in tests for full isolation.
+    """
+    if env is None:
+        merged: dict[str, str | None] = {}
+        if use_dotenv:
+            merged.update(dotenv_values(PROJECT_ROOT / ".env"))
+        merged.update(os.environ)
+        env = merged
+
+    path = Path(config_path or env.get("CQ_CONFIG_FILE") or DEFAULT_CONFIG_PATH)
+    raw = _read_yaml(_resolve(path, PROJECT_ROOT))
+    override = env.get("CQ_CONFIG_OVERRIDE")
+    if override:
+        raw = _deep_merge(raw, _read_yaml(_resolve(override, PROJECT_ROOT)))
+    _check_yaml_keys(raw)
+    if "env" in raw:
+        raise ConfigError("'env' section is populated from the environment, not YAML")
+
+    paths_raw = dict(raw.get("paths") or {})
+    data_dir = _resolve(env.get("CQ_DATA_DIR") or paths_raw.get("data_dir", "data"), PROJECT_ROOT)
+    paths_raw["data_dir"] = data_dir
+    raw["paths"] = paths_raw
+
+    db_raw = dict(raw.get("database") or {})
+    if "url" in db_raw:
+        db_raw["url"] = str(db_raw["url"]).replace("{data_dir}", data_dir.as_posix())
+    raw["database"] = db_raw
+
+    try:
+        return AppConfig(**raw, env=load_env_settings(env))
+    except ValidationError as exc:
+        raise ConfigError(f"invalid configuration:\n{exc}") from exc
