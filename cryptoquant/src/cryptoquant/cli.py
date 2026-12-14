@@ -257,7 +257,8 @@ def _cmd_collect(cfg: AppConfig, args: argparse.Namespace) -> int:
             "invalid_messages": collector.stream.invalid_messages,
             "reconnect_repairs": stats.reconnect_repairs,
             "spread_bps_max": max(spreads) if spreads else None,
-            "final_heartbeat": collector.heartbeat(),
+            # Last verdict taken while streaming; after shutdown the book is stale by design.
+            "last_running_heartbeat": collector.last_heartbeat,
         }
     )
     return 0

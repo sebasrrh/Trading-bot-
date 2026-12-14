@@ -43,3 +43,38 @@ duplicate order rejection, rollback, restart persistence, JSON logging/redaction
 
 ### Open issues
 * Market-data hosts must be reachable before Phase 2 can verify real data.
+
+## Phase 2: Market data collection and verification (2026-12-14)
+
+**Implemented**: public-only Binance client (refuses credentials, private URL unroutable),
+rate-limit weight throttle, retry with full jitter / Retry-After / 418 ban handling, bulk
+archive reader with SHA-256 checksum verification, history manager (backfill since listing,
+exchange-confirmed gaps, cross-timeframe resample check), taker-flow bars from aggTrades,
+WebSocket stream with reconnect, stale watchdog and 24h rotation, live collector, and a data
+quality gate that returns rejection codes (stale, incomplete, insufficient history, clock skew,
+stale order book). See `docs/DATA.md`.
+
+**Tests**: 113 offline tests pass (+2 network tests that pass against the real API); ruff and
+mypy strict are clean.
+
+**Checks on real data**
+- Backfill since 2017-08-17: 4h 20,405 / 1h 81,622 / 15m 326,477 bars; 5m and 1m since
+  2024-01-01 (310,747 / 1,553,737) with zero gaps. Re-runs insert nothing and find no revisions.
+- Exchange gaps confirmed by REST (not filled): 15m 33 gaps / 577 bars since listing; since 2022
+  only the 2023-03-24 outage.
+- Resample consistency: 1m→5m and 5m→15m 0 mismatches; 15m→1h 15 and 1h→4h 4 mismatches, all
+  in 2017–2021 and caused by Binance's own coarse-timeframe data (e.g. 4h 2021-01-21 08:00).
+- aggTrades rebuild kline volume, taker-buy volume and trade counts to ~1e-14 relative error.
+- 11-minute live collector run: 14 closed candles, 9,567 trades, 12 flow bars, 10 book
+  snapshots, one dropped connection automatically reconnected and repaired by REST, 0 invalid
+  messages. All 14 streamed candles match REST exactly; streamed flow bars match 1m klines.
+
+**Assumptions / open issues**
+- `api.binance.com` returns HTTP 451 from this environment; market data uses the official
+  `data-api.binance.vision` mirror. Order execution endpoints are not used (paper only).
+- Account fee tier cannot be read without an API key; costs use the configured 10 bps taker.
+- Futures funding / open interest endpoints are not integrated or verified yet.
+- Policy for the old 15m/1h/4h inconsistencies (prefer resampling from finer data?) is left
+  for Phase 3.
+- After the collector stops, the quality gate reports `data_stale` by design; `collect` now
+  reports the last heartbeat taken while streaming.
