@@ -197,3 +197,118 @@ def test_weekly_report_is_due_on_monday_and_catches_up_after_a_drop() -> None:
     assert ci._weekly_due("schedule", tue, "production", done)
     # First run after launch produces a report.
     assert ci._weekly_due("schedule", tue, "production", [])
+
+
+# --- heartbeat step: the exact `run:` script from the workflow, with a fake curl ---------
+
+WORKFLOW = ROOT.parent / ".github" / "workflows" / "forward-step.yml"
+FAKE_URL = "https://hc-ping.example/00000000-fake-test-uuid"
+
+
+def _heartbeat_step() -> dict[str, str]:
+    yaml = pytest.importorskip("yaml")
+    wf = yaml.safe_load(WORKFLOW.read_text())
+    (job,) = wf["jobs"].values()
+    (step,) = [s for s in job["steps"] if s.get("name", "").startswith("Heartbeat")]
+    return step
+
+
+def _heartbeat(
+    tmp_path: Path,
+    *,
+    url: str,
+    status: str,
+    outcome: str,
+    mode: str = "production",
+    curl_exit: int = 0,
+) -> tuple[subprocess.CompletedProcess[str], list[str], str]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    log, summary = tmp_path / "curl.log", tmp_path / "summary.md"
+    log.write_text("")
+    summary.write_text("")
+    curl = bin_dir / "curl"
+    curl.write_text(
+        '#!/bin/bash\nfor a in "$@"; do last="$a"; done\n'
+        'echo "$last" >> "$CURL_LOG"\necho "curl: error for $last" >&2\nexit "$CURL_EXIT"\n'
+    )
+    curl.chmod(0o755)
+    env = {
+        "PATH": f"{bin_dir}:/usr/bin:/bin",
+        "CURL_LOG": str(log),
+        "CURL_EXIT": str(curl_exit),
+        "HEARTBEAT_URL": url,
+        "RUN_STATUS": status,
+        "RUN_OUTCOME": outcome,
+        "MODE": mode,
+        "GITHUB_STEP_SUMMARY": str(summary),
+    }
+    r = subprocess.run(
+        ["bash", "-e", "-c", _heartbeat_step()["run"]],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return r, log.read_text().split(), summary.read_text()
+
+
+def test_heartbeat_step_runs_always() -> None:
+    step = _heartbeat_step()
+    assert step["if"] == "always()"
+    assert step["env"]["HEARTBEAT_URL"] == "${{ secrets.FORWARD_HEARTBEAT_URL }}"
+    assert step["env"]["RUN_OUTCOME"] == "${{ steps.run.outcome }}"
+
+
+@pytest.mark.parametrize(
+    ("status", "outcome", "expected"),
+    [
+        ("ok", "success", ""),  # step ok and ledger pushed (exit 0)
+        ("ok", "failure", "/fail"),  # step ok but the push failed (exit 1)
+        ("failed", "failure", "/fail"),  # all retries exhausted
+        ("refused", "failure", "/fail"),  # fingerprint or preflight refusal
+        ("discarded_invalid", "failure", "/fail"),
+        ("", "failure", "/fail"),  # ledger invalid at the end: no outputs written
+        ("", "cancelled", "/fail"),  # cancelled or timed out
+        ("", "skipped", "/fail"),  # an earlier step (checkout, install) failed
+    ],
+)
+def test_heartbeat_ping_kind(tmp_path: Path, status: str, outcome: str, expected: str) -> None:
+    r, pings, summary = _heartbeat(tmp_path, url=FAKE_URL, status=status, outcome=outcome)
+    assert r.returncode == 0
+    assert pings == [FAKE_URL + expected]
+    assert ("fail ping sent" if expected else "success ping sent") in summary
+    assert FAKE_URL not in r.stdout + r.stderr + summary  # the URL is never printed
+
+
+def test_heartbeat_missing_secret_is_visible_and_safe(tmp_path: Path) -> None:
+    r, pings, summary = _heartbeat(tmp_path, url="", status="ok", outcome="success")
+    assert r.returncode == 0 and pings == []
+    assert "::warning title=Heartbeat not configured::" in r.stdout
+    assert "not configured" in summary
+
+
+def test_heartbeat_rejects_non_https(tmp_path: Path) -> None:
+    r, pings, _ = _heartbeat(
+        tmp_path, url="http://insecure.example/x", status="ok", outcome="success"
+    )
+    assert r.returncode == 0 and pings == []
+    assert "::error title=Heartbeat misconfigured::" in r.stdout
+    assert "insecure.example" not in r.stdout + r.stderr
+
+
+def test_heartbeat_test_mode_never_pings(tmp_path: Path) -> None:
+    r, pings, summary = _heartbeat(
+        tmp_path, url=FAKE_URL, status="ok", outcome="success", mode="test"
+    )
+    assert r.returncode == 0 and pings == []
+    assert "secret set; test mode" in summary
+
+
+def test_heartbeat_delivery_failure_warns_without_leaking(tmp_path: Path) -> None:
+    r, pings, summary = _heartbeat(
+        tmp_path, url=FAKE_URL, status="ok", outcome="success", curl_exit=6
+    )
+    assert r.returncode == 0 and pings == [FAKE_URL]
+    assert "::warning title=Heartbeat ping failed::" in r.stdout
+    assert FAKE_URL not in r.stdout + r.stderr + summary

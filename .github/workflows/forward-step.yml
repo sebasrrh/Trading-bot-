@@ -87,19 +87,50 @@ jobs:
             --scenario "$scenario" ${{ inputs.report && '--report' || '' }}
 
       - name: Heartbeat (external dead-man's switch, optional)
-        # Each successful run pings FORWARD_HEARTBEAT_URL (repository secret, e.g. a
-        # healthchecks.io check with a 4h period and 1h grace). If pings stop for any
-        # reason - workflow disabled (60-day inactivity rule), schedule dropped, Actions
-        # outage, switch variable unset - the external service alerts. Skipped when the
-        # secret is not set. The URL carries no data.
-        if: always() && env.MODE == 'production'
+        # Production: a success ping only when the run step itself succeeded, which means
+        # the frozen step returned ok AND the ledger commit was pushed (forward_ci.py exits
+        # 0 only then). Anything else - retries exhausted, refusal, discarded ledger, push
+        # failure, earlier step failure, cancellation or timeout - sends <url>/fail. If
+        # pings stop altogether (workflow disabled by the 60-day rule, dropped schedule,
+        # Actions outage, switch variable unset) the external service alerts on silence.
+        # Test mode never pings: it only reports whether the secret is set. A missing
+        # secret raises a warning annotation and does not fail the job. The URL is never
+        # printed, and curl's own error text is suppressed.
+        if: always()
         env:
           HEARTBEAT_URL: ${{ secrets.FORWARD_HEARTBEAT_URL }}
           RUN_STATUS: ${{ steps.run.outputs.status }}
+          RUN_OUTCOME: ${{ steps.run.outcome }}
         run: |
-          if [ -z "$HEARTBEAT_URL" ]; then echo "no heartbeat configured"; exit 0; fi
-          if [ "$RUN_STATUS" = ok ]; then url="$HEARTBEAT_URL"; else url="$HEARTBEAT_URL/fail"; fi
-          curl -fsS -m 10 --retry 3 -o /dev/null "$url" || echo "::warning::heartbeat ping failed"
+          summary="${GITHUB_STEP_SUMMARY:-/dev/null}"
+          if [ -z "$HEARTBEAT_URL" ]; then
+            echo "::warning title=Heartbeat not configured::secret FORWARD_HEARTBEAT_URL is not set; no heartbeat ping sent"
+            echo "- Heartbeat: **not configured**, no ping sent" >> "$summary"
+            exit 0
+          fi
+          case "$HEARTBEAT_URL" in
+            https://*) ;;
+            *) echo "::error title=Heartbeat misconfigured::FORWARD_HEARTBEAT_URL is not an https URL; no ping sent"
+               echo "- Heartbeat: **misconfigured** (not https), no ping sent" >> "$summary"
+               exit 0 ;;
+          esac
+          if [ "$MODE" != production ]; then
+            echo "heartbeat secret is set; $MODE mode sends no ping"
+            echo "- Heartbeat: secret set; $MODE mode, no ping sent" >> "$summary"
+            exit 0
+          fi
+          if [ "$RUN_OUTCOME" = success ] && [ "$RUN_STATUS" = ok ]; then
+            kind=success; url="$HEARTBEAT_URL"
+          else
+            kind=fail; url="$HEARTBEAT_URL/fail"
+          fi
+          if curl -fsS -m 10 --retry 3 -o /dev/null "$url" 2>/dev/null; then
+            echo "heartbeat $kind ping sent (run outcome ${RUN_OUTCOME:-none}, status ${RUN_STATUS:-none})"
+            echo "- Heartbeat: $kind ping sent" >> "$summary"
+          else
+            echo "::warning title=Heartbeat ping failed::the $kind ping could not be delivered"
+            echo "- Heartbeat: **$kind ping failed to deliver**" >> "$summary"
+          fi
 
       - name: Keep the unpushed ledger for manual recovery
         if: failure() || cancelled()
