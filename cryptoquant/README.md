@@ -2,9 +2,12 @@
 
 Quantitative research and **paper-trading** system for BTC/USDT spot on Binance.
 
-> **Status: Phase 5 of 10 (backtesting) complete.** Both rule-based strategies were
-> evaluated with a pre-registered protocol and an untouched test set, and **both were rejected**.
-> Neither has a gross edge, and both lose about 23-28 bps per trade after costs (`docs/BACKTEST_RESULTS.md`).
+> **Status: Phase 6 (forward validation) running.** Phase 5 rejected both rule-based
+> strategies; neither has a gross edge, and both lose about 23-28 bps per trade after costs
+> (`docs/BACKTEST_RESULTS.md`). They stay rejected. Phase 6 runs only the frozen 4h EMA
+> crossover benchmark on new forward data, in paper mode, under a pre-registered
+> protocol (`docs/FORWARD_PROTOCOL.md`). About 1.5 trades are expected in 12 weeks, so the
+> first review is expected to be inconclusive.
 > Nothing in this project has demonstrated profitability, and nothing will be claimed
 > without statistically credible out-of-sample and forward-test evidence.
 >
@@ -23,6 +26,8 @@ nothing with the TypeScript Tradeboard app at the repository root.
 | [docs/LIQUIDITY.md](docs/LIQUIDITY.md) | Local order book, observed vs modelled liquidity, liquidity gate, cost accounting |
 | [docs/BACKTEST_PROTOCOL.md](docs/BACKTEST_PROTOCOL.md) | Pre-registered Phase 5 method: periods, sealed test set, fills, costs, metrics, decision rule |
 | [docs/BACKTEST_RESULTS.md](docs/BACKTEST_RESULTS.md) | Generated Phase 5 results: every period, variant, benchmark, cost level, regime and fold |
+| [docs/FORWARD_PROTOCOL.md](docs/FORWARD_PROTOCOL.md) | Pre-registered Phase 6 forward validation: frozen strategy, ledgers, gates, benchmarks, evaluation rule, schedule |
+| [docs/FORWARD_REPORT.md](docs/FORWARD_REPORT.md) | Generated forward-validation report (paper only; not evidence of profitability) |
 | [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) | Data/capital/cost limitations and critique of the strategy hypothesis |
 | [docs/PHASE_LOG.md](docs/PHASE_LOG.md) | What each phase delivered, test results, assumptions, open issues |
 
@@ -85,6 +90,11 @@ cryptoquant liquidity-report --since 2026-12-15  # rejection rates/examples from
 cryptoquant backtest --scope dev                # train + validation, grid, walk-forward
 cryptoquant backtest --scope test --unseal-test # the sealed test set: refused after the first access
 cryptoquant backtest-report                     # writes docs/BACKTEST_RESULTS.md
+
+# Forward validation (docs/FORWARD_PROTOCOL.md; paper only, public data)
+cryptoquant forward-freeze    # once: commit + fingerprint + forward start -> forward_ledger/
+cryptoquant forward-step      # every 4h after the close: candles, decisions, paper orders
+cryptoquant forward-report    # writes docs/FORWARD_REPORT.md
 ```
 
 Network hosts needed: `data-api.binance.vision`, `data-stream.binance.vision`,

@@ -71,6 +71,8 @@ cryptoquant/
     db/                    schema, engine/session, idempotent helpers
     data/ providers/ indicators/ microstructure/ derivatives/ news/ regime/
     signals/ ml/ decision/ risk/ execution/ backtest/ feedback/ training/ dashboard/
+    forward/               Phase 6: frozen rule + fingerprint, step, ledger, report
+  forward_ledger/          append-only forward observations (committed after each run)
   tests/
   docs/
 ```
@@ -141,8 +143,8 @@ number of looks at the holdout is auditable. `macro_observations` stores data vi
 | 3 | Indicators, regime classifier, rule-based strategies | ✅ done (truncation tests pass on synthetic and real data) |
 | 4 | Order book/microstructure, liquidity verdict, impact model | ✅ done (see docs/LIQUIDITY.md) |
 | 5 | Backtester, cost model, benchmarks, walk-forward | ✅ done: both strategies REJECTED (see docs/BACKTEST_RESULTS.md) |
-| 6 | Features, labels, models, calibration | OOS results vs baselines |
-| 7 | Paper engine on live data, risk engine | Restart-safe, no duplicate orders |
+| 6 | (modified by the owner) Forward validation of the frozen 4h EMA crossover benchmark, paper only | ⏳ running: docs/FORWARD_PROTOCOL.md; ≥ 12 weeks, extended until enough trades |
+| 7 | Features, labels, models, calibration; paper engine on live data | Not started: needs a new, independently tested hypothesis and owner approval |
 | 8 | Feedback, drift, retraining, champion/challenger | Promotion rules tested |
 | 9 | Streamlit dashboard | All panels on real DB data |
 | 10 | Integration tests, performance evaluation | Report with honest statistics |

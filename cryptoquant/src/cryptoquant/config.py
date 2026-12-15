@@ -429,6 +429,21 @@ class BacktestConfig(_Section):
         raise KeyError(name)
 
 
+class ForwardConfig(_Section):
+    """Phase 6 forward validation (docs/FORWARD_PROTOCOL.md). Part of the frozen
+    fingerprint: changing any value after the freeze stops the experiment."""
+
+    ledger_dir: str = "forward_ledger"  # relative to the project root, tracked in git
+    observe_seconds: float = Field(90.0, ge=20.0)  # live book observed before each check
+    # A paper order is only simulated if the run happens within this delay after the
+    # 4h decision; otherwise the decision is recorded as not executed (no run in time).
+    max_execution_delay_minutes: int = Field(60, ge=5)
+    min_trades_preliminary: int = Field(10, ge=1)
+    min_trades_statistical: int = Field(30, ge=1)
+    initial_weeks: int = Field(12, ge=1)
+    extension_weeks: int = Field(12, ge=1)
+
+
 class MLConfig(_Section):
     random_seed: int = 42
     label_horizon_bars: int = Field(ge=1)
@@ -543,6 +558,7 @@ class AppConfig(_Section):
     strategy: StrategyConfig
     ml: MLConfig
     backtest: BacktestConfig = BacktestConfig()
+    forward: ForwardConfig = ForwardConfig()
     news: NewsConfig
     providers: ProvidersConfig
     paths: PathsConfig

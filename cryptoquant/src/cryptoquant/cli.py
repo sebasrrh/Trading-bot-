@@ -604,6 +604,55 @@ def _cmd_backtest_report(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _forward_ledger(cfg: AppConfig) -> Any:
+    from pathlib import Path
+
+    from cryptoquant.forward.ledger import Ledger
+
+    return Ledger(Path(cfg.forward.ledger_dir))
+
+
+def _cmd_forward_freeze(cfg: AppConfig, _args: argparse.Namespace) -> int:
+    """Freeze the strategy: record commit, fingerprint and the forward start (once)."""
+    from pathlib import Path
+
+    from cryptoquant.forward.live import freeze
+
+    rec = freeze(cfg, _forward_ledger(cfg), Path.cwd())
+    _print({k: v for k, v in rec.items() if k != "experiment_config"})
+    return 0
+
+
+def _cmd_forward_step(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """One forward-validation run: candles, decisions, paper execution (no real orders)."""
+    from cryptoquant.core.timeutils import utc_now_ms
+    from cryptoquant.data.binance import PublicMarketDataClient
+    from cryptoquant.forward.live import LiveBookObserver, RestSource
+    from cryptoquant.forward.step import ForwardStep
+
+    client = PublicMarketDataClient(cfg)
+    seconds = args.seconds if args.seconds is not None else cfg.forward.observe_seconds
+    step = ForwardStep(
+        cfg, _forward_ledger(cfg), RestSource(client), LiveBookObserver(cfg, client, seconds)
+    )
+    res = step.process(utc_now_ms())
+    _print(res.run)
+    return res.exit_code
+
+
+def _cmd_forward_report(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from cryptoquant.core.timeutils import utc_now_ms
+    from cryptoquant.forward.report import build, render
+
+    rep = build(cfg, _forward_ledger(cfg), utc_now_ms())
+    Path(args.out).write_text(render(rep))
+    Path(args.json).write_text(json.dumps(rep, indent=2, default=str) + "\n")
+    print(f"wrote {args.out} and {args.json}", file=sys.stderr)
+    return 0
+
+
 def _add_backtest_parsers(sub: Any) -> None:
     bt = sub.add_parser("backtest", help="Phase 5 study (dev: train+validation; test: sealed)")
     bt.add_argument("--scope", choices=["dev", "test"], required=True)
@@ -621,6 +670,12 @@ def _add_backtest_parsers(sub: Any) -> None:
     bt.add_argument("--out", help="JSON output path")
     br = sub.add_parser("backtest-report", help="Markdown report from the study JSON files")
     br.add_argument("--out", default="docs/BACKTEST_RESULTS.md")
+    sub.add_parser("forward-freeze", help="Phase 6: freeze the strategy (once)")
+    fs = sub.add_parser("forward-step", help="Phase 6: one forward run (paper only)")
+    fs.add_argument("--seconds", type=float, help="order-book observation seconds")
+    fr = sub.add_parser("forward-report", help="Phase 6: forward-validation report")
+    fr.add_argument("--out", default="docs/FORWARD_REPORT.md")
+    fr.add_argument("--json", default="forward_ledger/report.json")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -693,6 +748,9 @@ _COMMANDS = {
     "liquidity-report": _cmd_liquidity_report,
     "backtest": _cmd_backtest,
     "backtest-report": _cmd_backtest_report,
+    "forward-freeze": _cmd_forward_freeze,
+    "forward-step": _cmd_forward_step,
+    "forward-report": _cmd_forward_report,
 }
 
 

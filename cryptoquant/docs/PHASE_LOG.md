@@ -249,3 +249,56 @@ except the episode count. Neither advances to live-data paper trading as a candi
 * 972 grid configurations, 13 variants and 3 benchmarks were evaluated. The deflated Sharpe accounts for the grid.
 * The protocol's exit rules are textbook choices. Other exit designs were not explored, deliberately, to avoid fitting.
 * The 4h EMA crossover benchmark was positive in all three periods, but it has only 53 trades in total and has now been seen on test. It is a hypothesis for new forward data only.
+
+## Phase 6: Forward validation of the 4h EMA crossover (modified scope, started 2026-12-15)
+
+**Scope (set by the owner).** Phase 6 is forward-validation research only:
+
+* The only eligible strategy is the Phase 5 4h EMA crossover benchmark, frozen.
+* Trend following and mean reversion stay rejected and are not run.
+* Paper mode only: no credentials, no real orders, no leverage, no shorts.
+
+**Delivered before the freeze**:
+* `docs/FORWARD_PROTOCOL.md`: the frozen rule, data provenance, signal and paper ledgers, gates, benchmarks, metrics, minimum trade counts, evaluation rule, reporting schedule and invalidation rules. Written and committed before any forward observation.
+* `forward/frozen.py`: the rule (`ema_state`, `state_on_15m`), and the fingerprint over its source, the paper execution, the gates, the evaluation code and every relevant config value.
+* `forward/step.py`:
+  * candle sync with revision, gap and staleness checks;
+  * a decision row for every closed forward 4h bar;
+  * simulated paper execution against the observed book, with the liquidity, risk and safety gates;
+  * crash recovery.
+* `forward/ledger.py` (append-only files), `forward/live.py` (public REST and WebSocket adapters, freeze) and `forward/report.py`.
+* `risk/gate.py`: the paper risk gate. It applies the drawdown halt, daily loss limit and loss-streak cooldown. Exits are never blocked.
+* New CLI commands: `forward-freeze`, `forward-step`, `forward-report`. New `forward:` config section.
+
+**Tests**: 263 offline tests pass (11 new), and ruff and mypy strict are clean. The new tests cover:
+* the fingerprint changing on any parameter change;
+* the rule equal to a direct EMA calculation;
+* no use of unclosed or pre-forward bars;
+* idempotent runs;
+* NO TRADE rows;
+* a full paper round trip and the report;
+* a late run rejected, then traded at the next timely bar;
+* a liquidity veto;
+* a fingerprint mismatch refused;
+* the kill switch;
+* crash recovery without a duplicate fill;
+* a drawdown halt flattening the position and vetoing later entries.
+
+**Live smoke test** (scratch ledger, discarded):
+* 1,503 4h and 49 15m candles synced, with no gaps, revisions or rejected rows.
+* Clock offset 6 ms.
+* WebSocket: one 30 s session received 13,570 messages with no book gaps.
+* The liquidity gate passed at 27.75 USDT.
+* A second run appended nothing.
+
+**Bug found by the smoke test.** `connected_at_end` was read after the session was stopped, so it was always false. It was replaced by `connected_at_check`. This was fixed before the freeze.
+
+**Assumptions**:
+* 18 MXN/USDT.
+* Warm-up of 1,500 4h bars.
+* 60-minute execution delay limit.
+* 90 s book observation per run.
+* 1 bp latency (an assumption).
+* The drawdown halt is permanent for the experiment.
+
+**Expected power.** About 6.4 trades a year, so about 1.5 in 12 weeks. That makes 10 trades about 1.6 years away and 30 trades about 4.7 years away. The 12-week review is expected to be INCONCLUSIVE - EXTEND.

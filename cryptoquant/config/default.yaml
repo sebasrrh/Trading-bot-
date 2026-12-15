@@ -206,6 +206,17 @@ ml:
 # Phase 5 evaluation (docs/BACKTEST_PROTOCOL.md). Pre-registered before any return
 # was computed; changes after results were seen are listed in that file, section 9.
 # The parameter grids are defined in config.py (BacktestConfig.grids).
+# Phase 6 forward validation (docs/FORWARD_PROTOCOL.md). Part of the frozen
+# fingerprint: any change here invalidates the running experiment.
+forward:
+  ledger_dir: forward_ledger
+  observe_seconds: 90.0            # live order book watched before each paper order
+  max_execution_delay_minutes: 60  # a decision with no run within this is not traded
+  min_trades_preliminary: 10       # independent completed trades
+  min_trades_statistical: 30
+  initial_weeks: 12
+  extension_weeks: 12
+
 backtest:
   periods:
     - {name: train, start: "2018-09-01", end: "2023-01-01"}
