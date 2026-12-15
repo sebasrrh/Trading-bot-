@@ -1,0 +1,16 @@
+{
+  "cash": 27.77777777777778,
+  "entry_cost": 0.0,
+  "entry_fill_id": 0,
+  "last_fill_id": 0,
+  "qty": 0.0,
+  "risk": {
+    "consecutive_losses": 0,
+    "cooldown_until_ms": 0,
+    "day_start_equity": 27.77777777777778,
+    "day_start_ms": 1797292800000,
+    "halt_reason": "",
+    "halted": false,
+    "peak_equity": 27.77777777777778
+  }
+}

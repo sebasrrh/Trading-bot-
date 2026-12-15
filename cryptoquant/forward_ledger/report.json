@@ -1,0 +1,37 @@
+{
+  "generated_at_ms": 1797308665933,
+  "freeze": {
+    "strategy": "ema_4h_crossover",
+    "strategy_version": "forward-1",
+    "git_commit": "b5e4af58912319d3db6790ab47ac454f7a371561",
+    "fingerprint": "0d54faedab800c3aad506eb8edbc1107470e5be6f6736f677ec50f185fd85fe9",
+    "frozen_at_ms": 1797308556748,
+    "forward_start_ms": 1797321600000
+  },
+  "decisions": {
+    "count": 0,
+    "by_action": {},
+    "latest": null
+  },
+  "monitoring": {
+    "runs": 1,
+    "decisions_with_timely_run": 0,
+    "decision_coverage": null,
+    "ws_sessions": 1,
+    "ws_observation_errors": 0,
+    "ws_reconnects": 0,
+    "ws_sessions_disconnected_at_check": 0,
+    "ws_messages": 26682,
+    "ws_invalid_messages": 0,
+    "book_gaps": 0,
+    "book_corruptions": 0,
+    "liquidity_observations": 1,
+    "liquidity_vetoes": 0,
+    "liquidity_veto_reasons": {},
+    "rest_rejected_rows": 0,
+    "events": {},
+    "max_abs_clock_offset_ms": 6
+  },
+  "status": "no forward data yet",
+  "weeks_observed": 0.0
+}

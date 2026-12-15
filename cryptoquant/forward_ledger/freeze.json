@@ -1,0 +1,152 @@
+{
+  "code_sha256": "d8310d509320d25280dbac316477a1a86c4602957650b99029073f003e4a1a9c",
+  "config_sha256": "7eb057d9f391ee2b2174c5eddc34fe36028b283b215de2f288f66df9ea430ec7",
+  "experiment_config": {
+    "costs": {
+      "fee_stress_multipliers": [
+        1.0,
+        1.5,
+        2.0
+      ],
+      "latency_ms": 250,
+      "latency_slippage_bps": 1.0,
+      "maker_fee_bps": 10.0,
+      "modelled_half_spread_bps": 0.5,
+      "modelled_impact_bps": 0.5,
+      "slippage_stress_multipliers": [
+        1.0,
+        2.0,
+        4.0
+      ],
+      "taker_fee_bps": 10.0
+    },
+    "evaluation": {
+      "block_bootstrap_mean_days": 10,
+      "block_bootstrap_samples": 2000,
+      "bootstrap_samples": 10000,
+      "episode_gap_bars": 96,
+      "seed": 42
+    },
+    "forward": {
+      "extension_weeks": 12,
+      "initial_weeks": 12,
+      "ledger_dir": "forward_ledger",
+      "max_execution_delay_minutes": 60,
+      "min_trades_preliminary": 10,
+      "min_trades_statistical": 30,
+      "observe_seconds": 90.0
+    },
+    "indicators": {
+      "adx_period": 14,
+      "atr_period": 14,
+      "bb_period": 20,
+      "bb_std": 2.0,
+      "breakout_lookback": 20,
+      "ema_fast": 50,
+      "ema_pullback": 20,
+      "ema_slope_bars": 3,
+      "ema_slow": 200,
+      "flow_window_bars": 4,
+      "gap_lookback_bars": 50,
+      "macd_fast": 12,
+      "macd_signal": 9,
+      "macd_slow": 26,
+      "pivot_k": 2,
+      "relvol_period": 20,
+      "return_vol_window": 96,
+      "rsi_period": 14
+    },
+    "liquidity": {
+      "abnormal_spread_floor_bps": 1.0,
+      "abnormal_spread_multiple": 5.0,
+      "baseline_window_seconds": 900,
+      "depth_band_bps": 10.0,
+      "depth_bands_bps": [
+        1.0,
+        5.0,
+        10.0,
+        25.0,
+        50.0
+      ],
+      "depth_collapse_fraction": 0.2,
+      "depth_levels": [
+        1,
+        5,
+        10,
+        20
+      ],
+      "max_book_age_ms": 2000,
+      "max_mid_range_bps": 30.0,
+      "max_participation_of_depth": 0.01,
+      "max_slippage_bps": 5.0,
+      "max_spread_bps": 5.0,
+      "max_stream_silence_ms": 5000,
+      "max_ticker_book_divergence_bps": 5.0,
+      "min_baseline_samples": 30,
+      "min_coverage_bps": 15.0,
+      "min_depth_quote": 25000.0,
+      "min_levels_per_side": 20,
+      "probe_interval_seconds": 15,
+      "probe_notionals_quote": [
+        25.0,
+        1000.0,
+        10000.0,
+        100000.0,
+        1000000.0
+      ],
+      "snapshot_levels": 1000,
+      "store_levels": 100,
+      "volatility_window_seconds": 60
+    },
+    "market": {
+      "exchange": "binance",
+      "symbol": "BTC/USDT"
+    },
+    "risk": {
+      "abnormal_loss_r_multiple": 1.5,
+      "allow_averaging_down": false,
+      "allow_martingale": false,
+      "allow_short": false,
+      "allow_size_up_to_exchange_minimum": false,
+      "cooldown_minutes": 240,
+      "leverage": 1,
+      "max_consecutive_losses": 4,
+      "max_daily_loss_pct": 2.0,
+      "max_drawdown_pct": 10.0,
+      "max_exposure_pct": 100.0,
+      "max_open_positions": 1,
+      "min_reward_to_risk": 1.5,
+      "risk_per_trade_pct": 0.5,
+      "trailing_stop_atr_multiple": 2.0,
+      "trailing_stop_enabled": false
+    },
+    "sizing": {
+      "initial_capital": 500.0,
+      "initial_capital_currency": "MXN",
+      "min_notional_quote": 5.0,
+      "mxn_per_quote": 18.0,
+      "qty_step": 1e-05
+    },
+    "strategy": {
+      "ema_fast": 50,
+      "ema_slow": 200,
+      "name": "ema_4h_crossover",
+      "timeframe": "4h",
+      "version": "forward-1"
+    }
+  },
+  "fingerprint": "0d54faedab800c3aad506eb8edbc1107470e5be6f6736f677ec50f185fd85fe9",
+  "forward_start_ms": 1797321600000,
+  "frozen_at_ms": 1797308556748,
+  "git_commit": "b5e4af58912319d3db6790ab47ac454f7a371561",
+  "initial_equity_quote": 27.77777777777778,
+  "risk_checks_not_applicable": [
+    "risk_per_trade_pct (sizing needs a stop distance)",
+    "min_reward_to_risk (no target or stop)",
+    "abnormal_loss_r_multiple (no planned risk R)",
+    "trailing_stop (would change the frozen strategy)"
+  ],
+  "strategy": "ema_4h_crossover",
+  "strategy_version": "forward-1",
+  "warmup_start_ms": 1775721600000
+}
