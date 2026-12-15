@@ -163,7 +163,50 @@ Weaknesses found while implementing:
 * **Signals cluster.** Consecutive signal bars are one trading opportunity, not several;
   the backtester must not re-enter on every bar of an episode.
 
+### 4.2 What Phase 5 measured (returns, net of costs)
+
+Full tables: `docs/BACKTEST_RESULTS.md`. Method: `docs/BACKTEST_PROTOCOL.md`. Mean net return
+per trade in bps (gross in brackets), train 2018-09 → 2022 / validation 2023-2024 /
+**test 2025-01 → 2026-12-14**:
+
+| | train | validation | test |
+|---|---|---|---|
+| Trend, default | −28.9 (−5.6) | −10.1 (+13.2) | **−28.3 (−5.0)** |
+| Mean reversion, default | −27.4 (−3.5) | −27.2 (−3.3) | **−22.8 (+1.2)** |
+
+* **Neither has a gross edge.** Even at zero cost, the means are within ±13 bps of zero
+  and change sign between periods. The ~24 bps market round trip then makes both clearly
+  negative. Halving costs would not change the conclusion.
+* **Neither beats random entries** in its own allowed regime with the same exits
+  (p = 0.64 / 0.23 / 0.71 for trend, 0.89 / 0.98 / 0.33 for mean reversion). The entry
+  conditions add nothing measurable.
+* **Order flow and volume.** Dropping the order-flow condition made the trend strategy
+  3.8-6.5 bps worse in all three periods: consistent in sign but far inside the noise (CIs about
+  ±20 bps). Dropping relative volume was worse in train, similar in validation and better in
+  test. Dropping volume in mean reversion changed nothing. No evidence that either improves
+  out-of-sample performance.
+* **More indicators did not help.** The simple trend baseline (regime + 1h trend only)
+  was the only trend variant with a positive gross mean in all three periods (+7.1 / +8.9 /
+  +4.6 bps). But its 998 / 756 / 504
+  trades fall into only 76 / 43 / 28 episodes, and it is still about 15-19 bps negative after costs.
+* **Parameters do not generalise.**
+  * Trend: 5.9% of the 729 grid configurations are positive on train and 21% on validation. The rank correlation between train and validation performance is **0.04**.
+  * The best train configuration (+22.8 bps) made −3.4 bps on validation. Walk-forward selection was worse than the fixed default in the test folds (−30.6 vs −28.3 bps).
+  * Mean reversion: **0 of 243** configurations are positive on train or on validation.
+* **Benchmarks.** No-trade beat both strategies in every period. The slow 4h EMA-50/200
+  crossover benchmark was positive in all three periods (+653% / +308% / +10% vs buy-and-hold
+  +134% / +462% / −50%). However, it made only 32 / 9 / 12 trades, and its test Sharpe CI includes 0.
+  It has now been seen on the test set, so it is a hypothesis for fresh forward data, not a
+  validated candidate.
+
 ## 5. Statistical power (how long before anything can be claimed)
+
+**Measured in Phase 5** (all three periods pooled, default configurations): the trend strategy
+made 171 trades in 137 independent episodes (16.5 a year), with per-trade σ = 102 bps. Detecting a
+true +10 bps edge with 80% power (one-sided 5%) needs about 640 trades, which is **about 31 years** of
+its signals; a +20 bps edge needs about 160 trades (8 years). Mean reversion: 950 trades / 396 episodes,
+σ = 88 bps, about 470 trades (4 years) for +10 bps. No backtest or paper period in this project
+can make the trend strategy's sample conclusive on its own.
 
 To show mean per-trade return μ is above zero at t ≈ 2 with per-trade standard deviation σ,
 we need about n ≈ (2σ/μ)² trades. With σ = 100 bps and μ = 10 bps net, **n ≈ 400 trades**.

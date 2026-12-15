@@ -162,4 +162,25 @@ Benchmarks:
 
 ## 9. Deviations after results were seen
 
-(none yet)
+**No change** was made to periods, exits, costs, parameters, variants, grid or decision rule
+after any result was seen. Commit history: the protocol (`8e966cc`) came before the
+backtester; the backtester was committed (`97823dc`) after the dev run and **before** the test
+set was unsealed. The test set was evaluated exactly once (`holdout_access`: one row,
+2026-12-15T03:53Z).
+
+Implementation details the protocol did not spell out, and how they were settled:
+
+1. **Deflated Sharpe on the test set** uses the number of grid configurations and the
+   dispersion of their daily Sharpe ratios measured on **train**. The grid itself was not
+   scored on the test set.
+2. **INCONCLUSIVE** covers any result that is positive on test but fails any criterion
+   (the protocol listed 1, 2 and 5 explicitly). This made no difference: both strategies are
+   REJECT.
+3. **Criterion 6** uses the trade-weighted mean net return of all walk-forward
+   out-of-sample trades (dev folds plus test folds).
+4. In the dev scope the candles are cut at the start of the test period **before** any
+   indicator is computed. A test checks that dev results are identical with and without the
+   later data.
+5. After the test run, a pooled power calculation (section *Statistical limitations* in
+   the phase log) re-used the trades of the same default configurations on all three
+   periods. No other configuration was evaluated on test data.

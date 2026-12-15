@@ -2,9 +2,11 @@
 
 Quantitative research and **paper-trading** system for BTC/USDT spot on Binance.
 
-> **Status: Phase 4 of 10 (order book and liquidity gate) complete.**
-> Signals are computed but have not been backtested; no model exists yet. Nothing in this project has demonstrated profitability, and nothing will be
-> claimed without statistically credible out-of-sample and forward-test evidence.
+> **Status: Phase 5 of 10 (backtesting) complete.** Both rule-based strategies were
+> evaluated with a pre-registered protocol and an untouched test set, and **both were rejected**.
+> Neither has a gross edge, and both lose about 23-28 bps per trade after costs (`docs/BACKTEST_RESULTS.md`).
+> Nothing in this project has demonstrated profitability, and nothing will be claimed
+> without statistically credible out-of-sample and forward-test evidence.
 >
 > **Real-money trading is not implemented.** Even with every live flag set, the safety
 > gate halts trading. See [docs/ARCHITECTURE.md §5](docs/ARCHITECTURE.md#5-safety-layers).
@@ -19,6 +21,8 @@ nothing with the TypeScript Tradeboard app at the repository root.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data flow, conventions, safety layers, schema, validation method, phase plan |
 | [docs/DATA.md](docs/DATA.md) | Data sources, formats, pitfalls found in real data, gaps, quality gate, live collector |
 | [docs/LIQUIDITY.md](docs/LIQUIDITY.md) | Local order book, observed vs modelled liquidity, liquidity gate, cost accounting |
+| [docs/BACKTEST_PROTOCOL.md](docs/BACKTEST_PROTOCOL.md) | Pre-registered Phase 5 method: periods, sealed test set, fills, costs, metrics, decision rule |
+| [docs/BACKTEST_RESULTS.md](docs/BACKTEST_RESULTS.md) | Generated Phase 5 results: every period, variant, benchmark, cost level, regime and fold |
 | [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) | Data/capital/cost limitations and critique of the strategy hypothesis |
 | [docs/PHASE_LOG.md](docs/PHASE_LOG.md) | What each phase delivered, test results, assumptions, open issues |
 
@@ -76,6 +80,11 @@ cryptoquant lookahead-check --since 2018-01-01 --cuts 12   # exit 2 if anything 
 cryptoquant orderbook-validate --checks 8      # local book vs fresh Binance snapshots
 cryptoquant liquidity-check --seconds 60 --notional 25 10000   # gate verdicts; exit 2 on veto
 cryptoquant liquidity-report --since 2026-12-15  # rejection rates/examples from stored checks
+
+# Backtesting (docs/BACKTEST_PROTOCOL.md; local database only)
+cryptoquant backtest --scope dev                # train + validation, grid, walk-forward
+cryptoquant backtest --scope test --unseal-test # the sealed test set: refused after the first access
+cryptoquant backtest-report                     # writes docs/BACKTEST_RESULTS.md
 ```
 
 Network hosts needed: `data-api.binance.vision`, `data-stream.binance.vision`,

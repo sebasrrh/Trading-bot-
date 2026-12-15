@@ -288,7 +288,7 @@ def _wf_totals(label: str, wf: dict[str, Any]) -> list[str]:
 
 
 def _grid_section(g: dict[str, Any]) -> list[str]:
-    lines = [f"{g['configs']} configurations, each run on train and validation."]
+    lines = [f"{g['configs']} configurations, each run on train and validation.", ""]
     rows = []
     for p, gp in g["periods"].items():
         rows.append(

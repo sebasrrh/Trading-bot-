@@ -192,3 +192,60 @@ slippage (1 bp guessed), uncalibrated gate thresholds (the 30 bps volatility lim
 triggered at 30.1 bps), hidden or iceberg liquidity, cancellations during our latency,
 gate behaviour during an outage, modelled backtest costs that cannot be checked against
 historical books. Our 25 USDT size practically never binds on depth.
+
+## Phase 5: Quantitative evaluation and backtesting (2026-12-15)
+
+**Method** (`docs/BACKTEST_PROTOCOL.md`, committed before any return was computed):
+* Chronological periods: train 2018-09 → 2022, validation 2023-2024, and a sealed test period 2025-01 → 2026-12-14. The test set was evaluated exactly once, and the access is recorded in `holdout_access`. A second access is refused unless forced, and would be reported.
+* Long only, no leverage, one position at a time. Fills are next-open market buys, ATR stops (gap fills at the open), strictly-crossed limit take-profits, Bollinger-mid target and time stop.
+* Pessimistic same-bar resolution (stop first). Zero such bars occurred.
+* Costs per market fill: 10 fee + 0.5 half spread + 0.5 impact + 1 latency = 12 bps, each counted once (Phase 4 `SideCost`). Take-profit limits pay the fee only.
+
+**Implemented**:
+* `backtest/engine.py` (simulator, sizing with the 0.00001 BTC step and 5 USDT minimum).
+* `backtest/metrics.py` (trade and portfolio metrics; episode bootstrap; stationary block bootstrap of Sharpe; PSR; deflated Sharpe).
+* `backtest/variants.py` (ablations by recombining condition columns, the random-entry pool, benchmark states).
+* `backtest/study.py`: grid, walk-forward, random null, cost grid, regime and year breakdowns, test seal. The dev scope physically drops test-period candles.
+* `backtest/report.py`: Markdown, with the decision rule applied mechanically.
+* CLI `backtest --scope dev|test` and `backtest-report`.
+
+**Tests**: 252 offline tests pass (26 new), with 2 network tests deselected; ruff and mypy strict are clean.
+* The engine is checked against hand-computed fills, gaps, ambiguity, target, time stop, period end, re-entry, truncation invariance, sizing and minimum.
+* The study tests cover the seal, test-data independence of dev results, structure, and the decision rule.
+* Six real trades were checked by hand against raw candles: entry bar, stop and take-profit levels, exit bar and price all match.
+
+**Results** (mean net bps per trade; full tables in `docs/BACKTEST_RESULTS.md`):
+
+| | train | validation | test | test 95% CI | episodes (test) |
+|---|---|---|---|---|---|
+| Trend following | −28.9 | −10.1 | **−28.3** | [−48.9, −5.7] | 32 |
+| Mean reversion | −27.4 | −27.2 | **−22.8** | [−30.0, −15.1] | 109 |
+
+* Gross (zero-cost) means were −5.6 / +13.2 / −5.0 (trend) and −3.5 / −3.3 / +1.2 (mean reversion): no gross edge.
+* Test portfolio return: trend −9.1% (max DD −10.3%, Sharpe −1.68), mean reversion −43.3% (max DD −44.4%, Sharpe −3.69).
+* Benchmarks in the test period: buy-and-hold −50.2%, 4h EMA crossover +10.4%, regime timing −8.4%, no-trade 0%.
+* Neither strategy beats random entries in its own regime (test p = 0.71 and 0.33).
+* Parameter grid:
+  * Trend: 5.9% of 729 configurations positive on train, 21% on validation, rank correlation 0.04.
+  * Mean reversion: 0 of 243 positive in either period.
+* Walk-forward selection (trend): dev folds −16.3 bps vs the default's −24.5 (both negative), test folds −30.6 vs −28.3.
+* Walk-forward selection (mean reversion): chose NO TRADE in every fold from 2020 on, because no configuration was positive in-sample.
+* By regime: no regime with a consistent positive result. The research variants without the regime filter are negative in every period.
+* The 10% drawdown limit would have stopped trading on 2021-10-19 and 2026-07-23 (trend), and on 2019-11-08, 2023-05-24 and 2025-04-06 (mean reversion).
+
+**Decision (pre-registered rule): both strategies REJECT.** They fail every criterion
+except the episode count. Neither advances to live-data paper trading as a candidate.
+
+**Bugs found and fixed during the phase**:
+* Trade-return arrays became `object` dtype when empty walk-forward folds were concatenated.
+* `bars_held` counted the exit bar for open-price exits.
+* The data package had never been linted, because ruff honours `.gitignore`. It was linted in a separate commit with no behaviour change.
+
+**Statistical limitations**:
+* Trend: 16.5 episodes a year, per-trade σ ≈ 102 bps. A +10 bps edge needs about 640 trades (about 31 years of signals) for 80% power.
+* Costs are modelled, not observed historically, and fees are the assumed base tier.
+* Regimes lag.
+* 2018-2021 has exchange gaps (4.6% of bars blocked).
+* 972 grid configurations, 13 variants and 3 benchmarks were evaluated. The deflated Sharpe accounts for the grid.
+* The protocol's exit rules are textbook choices. Other exit designs were not explored, deliberately, to avoid fitting.
+* The 4h EMA crossover benchmark was positive in all three periods, but it has only 53 trades in total and has now been seen on test. It is a hypothesis for new forward data only.
