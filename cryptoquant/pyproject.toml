@@ -34,6 +34,7 @@ dev = [
     "types-PyYAML",
     "types-requests",
     "pandas-stubs",
+    "scipy-stubs",
     "TA-Lib>=0.6",  # independent reference implementation for indicator tests
 ]
 

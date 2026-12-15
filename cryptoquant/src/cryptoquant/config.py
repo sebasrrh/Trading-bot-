@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -318,6 +319,116 @@ class StrategyConfig(_Section):
     mean_reversion: MeanReversionConfig = MeanReversionConfig()
 
 
+class ExitRulesConfig(_Section):
+    """How a simulated long position is closed (docs/BACKTEST_PROTOCOL.md section 4)."""
+
+    stop_atr: float = Field(gt=0)
+    # Take-profit at reward_risk x stop distance; None = no take-profit.
+    reward_risk: float | None = Field(None, gt=0)
+    # "bb_mid": sell at the next open once a bar closes at or above the Bollinger mid.
+    target: Literal["none", "bb_mid"] = "none"
+    max_hold_bars: int = Field(ge=1)
+
+
+class BacktestPeriod(_Section):
+    name: str
+    start: str  # ISO date, UTC, inclusive
+    end: str  # ISO date, UTC, exclusive
+
+    @property
+    def start_ms(self) -> int:
+        return _iso_ms(self.start)
+
+    @property
+    def end_ms(self) -> int:
+        return _iso_ms(self.end)
+
+
+def _iso_ms(value: str) -> int:
+    dt = datetime.fromisoformat(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp() * 1000)
+
+
+_TREND_GRID: dict[str, tuple[float, ...]] = {
+    "rsi_min": (45.0, 50.0, 55.0),
+    "relvol_min": (1.0, 1.2, 1.5),
+    "taker_buy_ratio_min": (0.50, 0.52, 0.55),
+    "stop_atr": (1.5, 2.0, 3.0),
+    "reward_risk": (1.5, 2.0, 3.0),
+    "max_hold_bars": (48, 96, 192),
+}
+_MR_GRID: dict[str, tuple[float, ...]] = {
+    "rsi_max": (25.0, 30.0, 35.0),
+    "vwap_dev_atr_min": (1.0, 1.5, 2.0),
+    "relvol_min": (0.8, 1.0, 1.2),
+    "stop_atr": (1.5, 2.0, 3.0),
+    "max_hold_bars": (16, 32, 64),
+}
+
+
+class BacktestConfig(_Section):
+    """Phase 5 evaluation settings. Changing any of these after results were seen must
+    be recorded in docs/BACKTEST_PROTOCOL.md section 9."""
+
+    periods: tuple[BacktestPeriod, ...] = (
+        BacktestPeriod(name="train", start="2018-09-01", end="2023-01-01"),
+        BacktestPeriod(name="validation", start="2023-01-01", end="2025-01-01"),
+        BacktestPeriod(name="test", start="2025-01-01", end="2026-12-15"),
+    )
+    sealed_period: str = "test"
+    exits: dict[str, ExitRulesConfig] = {
+        "mtf_trend_momentum_orderflow": ExitRulesConfig(
+            stop_atr=2.0, reward_risk=2.0, max_hold_bars=96
+        ),
+        "mean_reversion": ExitRulesConfig(stop_atr=2.0, target="bb_mid", max_hold_bars=32),
+    }
+    # Trades entering less than this many bars after the previous exit share an episode.
+    episode_gap_bars: int = Field(96, ge=0)
+    bootstrap_samples: int = Field(10_000, ge=100)
+    block_bootstrap_mean_days: int = Field(10, ge=1)
+    block_bootstrap_samples: int = Field(2_000, ge=100)
+    random_null_simulations: int = Field(1_000, ge=10)
+    seed: int = 42
+    # Exchange filters (BTCUSDT, verified in Phase 2 market-data metadata).
+    min_notional_quote: float = Field(5.0, gt=0)
+    qty_step: float = Field(1e-5, gt=0)
+    # Fee x / slippage x scenarios. (0, 0) is the gross result.
+    fee_multipliers: tuple[float, ...] = (0.0, 1.0, 1.5, 2.0)
+    slippage_multipliers: tuple[float, ...] = (0.0, 1.0, 2.0, 4.0)
+    walk_forward_first_fold: str = "2019-07-01"
+    walk_forward_fold_months: int = Field(6, ge=1)
+    walk_forward_min_trades: int = Field(20, ge=1)
+    grids: dict[str, dict[str, tuple[float, ...]]] = {
+        "mtf_trend_momentum_orderflow": _TREND_GRID,
+        "mean_reversion": _MR_GRID,
+    }
+
+    @model_validator(mode="after")
+    def _check(self) -> BacktestConfig:
+        names = [p.name for p in self.periods]
+        if len(set(names)) != len(names):
+            raise ValueError("backtest period names must be unique")
+        for a, b in zip(self.periods, self.periods[1:], strict=False):
+            if a.end_ms != b.start_ms:
+                raise ValueError(f"periods {a.name} and {b.name} are not contiguous")
+        for p in self.periods:
+            if p.start_ms >= p.end_ms:
+                raise ValueError(f"period {p.name} is empty")
+        if self.sealed_period != names[-1]:
+            raise ValueError("the sealed period must be the last (most recent) period")
+        if 0.0 in self.fee_multipliers and 0.0 not in self.slippage_multipliers:
+            raise ValueError("a gross (0, 0) scenario needs 0 in both multiplier lists")
+        return self
+
+    def period(self, name: str) -> BacktestPeriod:
+        for p in self.periods:
+            if p.name == name:
+                return p
+        raise KeyError(name)
+
+
 class MLConfig(_Section):
     random_seed: int = 42
     label_horizon_bars: int = Field(ge=1)
@@ -431,6 +542,7 @@ class AppConfig(_Section):
     regime: RegimeConfig = RegimeConfig()
     strategy: StrategyConfig
     ml: MLConfig
+    backtest: BacktestConfig = BacktestConfig()
     news: NewsConfig
     providers: ProvidersConfig
     paths: PathsConfig

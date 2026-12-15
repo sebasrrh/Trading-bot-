@@ -203,6 +203,30 @@ ml:
   test_fraction: 0.2
   walk_forward_folds: 5
 
+# Phase 5 evaluation (docs/BACKTEST_PROTOCOL.md). Pre-registered before any return
+# was computed; changes after results were seen are listed in that file, section 9.
+# The parameter grids are defined in config.py (BacktestConfig.grids).
+backtest:
+  periods:
+    - {name: train, start: "2018-09-01", end: "2023-01-01"}
+    - {name: validation, start: "2023-01-01", end: "2025-01-01"}
+    - {name: test, start: "2025-01-01", end: "2026-12-15"}   # sealed
+  sealed_period: test
+  exits:
+    mtf_trend_momentum_orderflow: {stop_atr: 2.0, reward_risk: 2.0, target: none, max_hold_bars: 96}
+    mean_reversion: {stop_atr: 2.0, target: bb_mid, max_hold_bars: 32}
+  episode_gap_bars: 96
+  bootstrap_samples: 10000
+  random_null_simulations: 1000
+  seed: 42
+  min_notional_quote: 5.0
+  qty_step: 0.00001
+  fee_multipliers: [0.0, 1.0, 1.5, 2.0]
+  slippage_multipliers: [0.0, 1.0, 2.0, 4.0]
+  walk_forward_first_fold: "2019-07-01"
+  walk_forward_fold_months: 6
+  walk_forward_min_trades: 20
+
 news:
   enabled: false
   llm_provider: none

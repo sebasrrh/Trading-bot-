@@ -505,6 +505,124 @@ def _cmd_liquidity_report(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+HOLDOUT_EXPERIMENT = "phase5_backtest"
+
+
+def _report_path(cfg: AppConfig, scope: str) -> Any:
+    return cfg.paths.data_dir / "reports" / f"phase5_{scope}.json"
+
+
+def _cmd_backtest(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Run the pre-registered Phase 5 study (docs/BACKTEST_PROTOCOL.md)."""
+    import hashlib
+    from pathlib import Path
+
+    from cryptoquant.backtest.study import run_study
+    from cryptoquant.core.timeutils import utc_now_ms
+    from cryptoquant.db.models import HoldoutAccessRow
+    from cryptoquant.signals.pipeline import load_candle_frames
+
+    engine = create_db_engine(cfg.database.url, echo=cfg.database.echo)
+    init_db(engine)
+    factory = make_session_factory(engine)
+    sealed = cfg.backtest.period(cfg.backtest.sealed_period)
+    trials = None
+    if args.scope == "test":
+        if not args.unseal_test:
+            print(
+                "the test scope is the single final evaluation: pass --unseal-test", file=sys.stderr
+            )
+            return 2
+        dev_path = _report_path(cfg, "dev")
+        if not dev_path.exists():
+            print(f"run the dev scope first ({dev_path} missing)", file=sys.stderr)
+            return 2
+        dev = json.loads(dev_path.read_text())
+        trials = {
+            name: tuple(block["grid"]["trial_moments"][cfg.backtest.periods[0].name])
+            for name, block in dev["strategies"].items()
+        }
+        with session_scope(factory) as s:
+            previous = s.query(HoldoutAccessRow).filter_by(experiment=HOLDOUT_EXPERIMENT).count()
+            if previous and not args.allow_repeat_access:
+                print(
+                    f"the test set was already evaluated {previous} time(s); "
+                    "repeat access is refused (see holdout_access)",
+                    file=sys.stderr,
+                )
+                return 2
+            blob = json.dumps(cfg.model_dump(mode="json", exclude={"env"}), sort_keys=True)
+            # The access is recorded before the run, so a crash still counts as a look.
+            s.add(
+                HoldoutAccessRow(
+                    ts_ms=utc_now_ms(),
+                    experiment=HOLDOUT_EXPERIMENT,
+                    test_start_ms=sealed.start_ms,
+                    test_end_ms=sealed.end_ms,
+                    note=json.dumps(
+                        {
+                            "config_sha256": hashlib.sha256(blob.encode()).hexdigest()[:16],
+                            "previous_accesses": previous,
+                            "reason": args.reason,
+                        }
+                    ),
+                )
+            )
+    end = sealed.start_ms if args.scope == "dev" else sealed.end_ms
+    with session_scope(factory) as s:
+        candles = load_candle_frames(s, cfg.market.symbol, 0, end)
+    result = run_study(
+        cfg,
+        candles,
+        args.scope,
+        unsealed=args.scope == "test",
+        progress=lambda m: print(m, file=sys.stderr, flush=True),
+        trials=trials,
+    )
+    with session_scope(factory) as s:
+        result["holdout_access"] = [
+            {"at": ms_to_dt(r.ts_ms).isoformat(), "note": r.note}
+            for r in s.query(HoldoutAccessRow).filter_by(experiment=HOLDOUT_EXPERIMENT)
+        ]
+    out = Path(args.out) if args.out else _report_path(cfg, args.scope)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(result, indent=1, default=float))
+    print(f"wrote {out}", file=sys.stderr)
+    return 0
+
+
+def _cmd_backtest_report(cfg: AppConfig, args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from cryptoquant.backtest.report import render
+
+    dev = json.loads(_report_path(cfg, "dev").read_text())
+    test_path = _report_path(cfg, "test")
+    test = json.loads(test_path.read_text()) if test_path.exists() else None
+    Path(args.out).write_text(render(dev, test))
+    print(f"wrote {args.out}", file=sys.stderr)
+    return 0
+
+
+def _add_backtest_parsers(sub: Any) -> None:
+    bt = sub.add_parser("backtest", help="Phase 5 study (dev: train+validation; test: sealed)")
+    bt.add_argument("--scope", choices=["dev", "test"], required=True)
+    bt.add_argument(
+        "--unseal-test",
+        action="store_true",
+        help="evaluate the sealed test period (recorded in holdout_access)",
+    )
+    bt.add_argument(
+        "--allow-repeat-access",
+        action="store_true",
+        help="evaluate the test set again; the repeat is recorded and reported",
+    )
+    bt.add_argument("--reason", default="pre-registered final evaluation")
+    bt.add_argument("--out", help="JSON output path")
+    br = sub.add_parser("backtest-report", help="Markdown report from the study JSON files")
+    br.add_argument("--out", default="docs/BACKTEST_RESULTS.md")
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cryptoquant", description=__doc__)
     parser.add_argument("--config", help="YAML config file (default: config/default.yaml)")
@@ -552,6 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     lr = sub.add_parser("liquidity-report", help="rejection rates and examples from stored checks")
     lr.add_argument("--since", required=True)
     lr.add_argument("--purpose", nargs="+", default=["probe", "event", "decision", "manual"])
+    _add_backtest_parsers(sub)
     return parser
 
 
@@ -572,6 +691,8 @@ _COMMANDS = {
     "liquidity-check": _cmd_liquidity_check,
     "orderbook-validate": _cmd_orderbook_validate,
     "liquidity-report": _cmd_liquidity_report,
+    "backtest": _cmd_backtest,
+    "backtest-report": _cmd_backtest_report,
 }
 
 
