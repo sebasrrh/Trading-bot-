@@ -27,6 +27,7 @@ nothing with the TypeScript Tradeboard app at the repository root.
 | [docs/BACKTEST_PROTOCOL.md](docs/BACKTEST_PROTOCOL.md) | Pre-registered Phase 5 method: periods, sealed test set, fills, costs, metrics, decision rule |
 | [docs/BACKTEST_RESULTS.md](docs/BACKTEST_RESULTS.md) | Generated Phase 5 results: every period, variant, benchmark, cost level, regime and fold |
 | [docs/FORWARD_PROTOCOL.md](docs/FORWARD_PROTOCOL.md) | Pre-registered Phase 6 forward validation: frozen strategy, ledgers, gates, benchmarks, evaluation rule, schedule |
+| [docs/FORWARD_OPERATIONS.md](docs/FORWARD_OPERATIONS.md) | Running the frozen forward step on GitHub Actions: ledger branch, integrity checks, failure handling, tests, cost, launch steps |
 | [docs/FORWARD_REPORT.md](docs/FORWARD_REPORT.md) | Generated forward-validation report (paper only; not evidence of profitability) |
 | [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) | Data/capital/cost limitations and critique of the strategy hypothesis |
 | [docs/PHASE_LOG.md](docs/PHASE_LOG.md) | What each phase delivered, test results, assumptions, open issues |

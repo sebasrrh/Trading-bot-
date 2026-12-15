@@ -162,3 +162,24 @@ def test_committed_ledger_reads_git_and_catches_a_rewrite(
     assert any("not an append" in p for p in probs)
     ci.restore_ledger()
     assert ci.working_ledger() == base()
+
+
+def test_missed_slots_since_previous_run_are_counted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A dropped schedule leaves no record of its own; the next run must count the gap."""
+    led = tmp_path / "forward_ledger"
+    led.mkdir()
+    s0 = 100 * H4
+    (led / "ops.jsonl").write_text(
+        json.dumps({"type": "workflow_run", "mode": "production", "slot_close_ms": s0}) + "\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    for k in ("GITHUB_REPOSITORY", "GITHUB_RUN_ID"):
+        monkeypatch.delenv(k, raising=False)
+    args = type("A", (), {"mode": "production", "branch": "forward-ledger"})()
+    row = ci._base_row(args, s0 + 3 * H4 + 6 * 60_000, "none")
+    assert row["slot_close_ms"] == s0 + 3 * H4
+    assert row["missed_slots_since_last_run"] == 2  # slots s0+1 and s0+2 had no run
+    row = ci._base_row(args, s0 + H4 + 60_000, "none")
+    assert row["missed_slots_since_last_run"] == 0

@@ -304,3 +304,29 @@ except the episode count. Neither advances to live-data paper trading as a candi
 * The drawdown halt is permanent for the experiment.
 
 **Expected power.** About 6.4 trades a year, so about 1.5 in 12 weeks. That makes 10 trades about 1.6 years away and 30 trades about 4.7 years away. The 12-week review is expected to be INCONCLUSIVE - EXTEND.
+
+### Phase 6 operations: GitHub Actions infrastructure (2026-12-15, built and tested, NOT launched)
+
+**Owner decision.** Run the frozen `forward-step` on GitHub Actions instead of a VPS or Claude scheduled tasks. The infrastructure is implemented and tested, but not launched.
+
+**Delivered** (no change under `src/`, `config/` or `pyproject.toml`; the fingerprint is unchanged):
+* `.github/workflows/forward-step.yml`: cron at :05 after each 4h close, concurrency control, alerts.
+* `ops/forward_ci.py`: preflight, bounded retries, append-only verification, ops record and non-forced push.
+* `ops/requirements-forward.lock`: exact runtime versions of the freeze environment.
+* `docs/FORWARD_OPERATIONS.md`.
+* `tests/test_forward_ci.py` (13 tests).
+* Branches: `forward-ledger` (production ledger, at `40e69bb`, untouched) and `forward-ledger-test` (test ledger with the `TEST_LEDGER` marker).
+
+**Tests on real GitHub-hosted runners:**
+* 13 runs plus 1 cancelled run, covering every fault scenario; all behaved as designed. Details are in `docs/FORWARD_OPERATIONS.md` §7.
+* 29 test-branch ledger commits were verified append-only, with 0 violations.
+* Binance REST and the WebSocket work from the runners. The full 90 s book observation ran every time.
+* Step time 97-103 s; job time about 2-2.5 min.
+* Billable 0 ms, because the repository is public.
+
+**Bug found and fixed before any GitHub run.** In the local rehearsal, the snapshot of the committed ledger was empty: `git ls-tree` does not accept the `HEAD:./dir` form. So the append-only rule compared against nothing; only the parse checks were active. It is fixed, and covered by a test against a real git repository. A new `rewrite` scenario confirms the rule now catches an edited committed record.
+
+**Notes**:
+* The repository is public, so the ledger and run logs are public.
+* GitHub disables scheduled workflows in public repositories after 60 days without activity, so a manual check around week 7 is needed.
+* The official forward start is unchanged (2026-12-15 08:00 UTC). Decisions for bars that close before launch will be recorded late, with their true delay. No paper order can be backdated for them.
