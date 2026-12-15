@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>CryptoQuant — Forward Experiment Terminal</title>
+<link rel="stylesheet" href="/static/styles.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="brand-mark">CRYPTO<span>QUANT</span></div>
+      <div class="brand-sub">Forward experiment · read-only</div>
+    </div>
+    <nav class="nav" id="nav" aria-label="Pages">
+      <a href="#/overview" data-page="overview"><span class="k">01</span>Overview</a>
+      <a href="#/signals" data-page="signals"><span class="k">02</span>Live Signals</a>
+      <a href="#/trades" data-page="trades"><span class="k">03</span>Trade History</a>
+      <a href="#/performance" data-page="performance"><span class="k">04</span>Performance</a>
+      <a href="#/risk" data-page="risk"><span class="k">05</span>Risk</a>
+      <a href="#/health" data-page="health"><span class="k">06</span>System Health</a>
+      <a href="#/data" data-page="data"><span class="k">07</span>Data &amp; Methods</a>
+    </nav>
+    <div class="side-foot" id="side-foot"></div>
+  </aside>
+  <div class="main">
+    <header class="top">
+      <h1 id="title">Overview</h1>
+      <span class="crumb" id="crumb"></span>
+      <span class="spacer"></span>
+      <span class="meta" id="meta">Loading…</span>
+      <label class="sr-only" for="source">Ledger source</label>
+      <select id="source" class="btn" aria-label="Ledger source"></select>
+      <button type="button" class="btn" id="reload" title="Reload the ledger snapshot">Reload</button>
+      <button type="button" class="btn" id="theme" title="Toggle light / dark">Light</button>
+    </header>
+    <div class="filters" id="filters"></div>
+    <main class="content" id="content" tabindex="-1"></main>
+  </div>
+</div>
+<noscript><p style="padding:20px">The dashboard needs JavaScript (no external resources are loaded).</p></noscript>
+</body>
+</html>
