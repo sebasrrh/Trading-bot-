@@ -314,7 +314,7 @@ except the episode count. Neither advances to live-data paper trading as a candi
 * `ops/forward_ci.py`: preflight, bounded retries, append-only verification, ops record and non-forced push.
 * `ops/requirements-forward.lock`: exact runtime versions of the freeze environment.
 * `docs/FORWARD_OPERATIONS.md`.
-* `tests/test_forward_ci.py` (13 tests).
+* `tests/test_forward_ci.py` (14 tests).
 * Branches: `forward-ledger` (production ledger, at `40e69bb`, untouched) and `forward-ledger-test` (test ledger with the `TEST_LEDGER` marker).
 
 **Tests on real GitHub-hosted runners:**
@@ -328,5 +328,36 @@ except the episode count. Neither advances to live-data paper trading as a candi
 
 **Notes**:
 * The repository is public, so the ledger and run logs are public.
-* GitHub disables scheduled workflows in public repositories after 60 days without activity, so a manual check around week 7 is needed.
+* GitHub disables scheduled workflows in public repositories after 60 days without activity. The procedure is owner commits to `main` on about day 30 and day 60, plus an external heartbeat (`docs/FORWARD_OPERATIONS.md` §9).
 * The official forward start is unchanged (2026-12-15 08:00 UTC). Decisions for bars that close before launch will be recorded late, with their true delay. No paper order can be backdated for them.
+
+### Phase 6 operations: pre-launch audit (2026-12-15, verdict NOT READY TO LAUNCH, owner actions pending)
+
+**Owner decision.** The repository stays **public**.
+
+**Additions** (operations only; the fingerprint is unchanged):
+* An optional external heartbeat (secret `FORWARD_HEARTBEAT_URL`).
+* A weekly report catch-up when the Monday run is missed.
+* Node 24 actions: `checkout@v5`, `setup-python@v6`, `upload-artifact@v6`.
+
+**Re-tested on runners:**
+
+| Scenario | Outcome |
+|---|---|
+| `report` | ok; both reports generated |
+| `corrupt` (twice) | discarded, artifact kept, alert raised; the second run had no Node 20 warning |
+| `normal` | ok |
+
+**Verified:**
+* Public visibility.
+* Billable 0 ms.
+* Fingerprint and commit pinned.
+* The workflow is not on `main` and the switch variable is unset, so nothing can run in production.
+
+**Still open, all owner actions** (the API refused ruleset writes from this session):
+1. A ruleset on `forward-ledger` blocking deletion and force pushes. Required.
+2. The heartbeat secret. Strongly recommended.
+3. At launch: the variable `FORWARD_EXPERIMENT_ENABLED`, the workflow file on `main`, and enabling the workflow.
+
+**Execution window.** It holds for a schedule lag of up to about 57 minutes. The real lag cannot be measured before launch, and it is recorded in every run.
+
