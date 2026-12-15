@@ -152,8 +152,15 @@ Each `ops.jsonl` row records:
    open issue, "Forward experiment alert", created if none is open.
 2. **GitHub email.** GitHub emails failed scheduled runs to the user who created the
    workflow. If the workflow is later re-enabled, the emails go to whoever re-enabled it.
-3. **Heartbeat.** Each production run pings `FORWARD_HEARTBEAT_URL`; a run whose status
-   is not `ok` pings `<url>/fail`. Use, for example, a healthchecks.io check with a 4 h
+3. **Heartbeat.** Each production run pings `FORWARD_HEARTBEAT_URL`.
+   - The success ping is sent only if the run step **succeeded**: the frozen step
+     returned `ok` **and** the ledger commit was pushed.
+   - Every other result pings `<url>/fail`: retries exhausted, refusal, discarded ledger,
+     push failure, an earlier step failing, cancellation or timeout.
+   - A missing secret raises a "Heartbeat not configured" warning; the job still
+     passes. A non-https value raises an error annotation and sends no ping.
+   - Test mode never pings; it only reports whether the secret is set.
+   - The URL is never printed. Use, for example, a healthchecks.io check with a 4 h
    period and 1 h grace. This is the only channel that detects **absence**: the 60-day
    auto-disable, a dropped schedule, an Actions outage, or the switch being turned off.
    A disabled workflow cannot raise an issue or send a failure email.
@@ -234,6 +241,15 @@ heartbeat, the weekly catch-up and Node 24 actions (`checkout@v5`, `setup-python
 The heartbeat step's shell logic was tested locally in three cases: `ok` pings the URL,
 any other status pings `/fail`, and the step is skipped when no secret is set. In test
 mode the step is skipped by design. The test alert issues #1-#3 were closed.
+
+**Heartbeat verification (2026-12-15).**
+
+- Offline tests run the workflow's exact step script with a fake `curl`. They cover the
+  success, failure, missing-secret, non-https, test-mode and delivery-failure cases
+  (`tests/test_forward_ci.py`).
+- These tests found a bug: a failed push still sent a success ping. It is fixed by also
+  requiring the step's outcome to be success.
+- Test run 49590472318 confirmed that the secret is set and masked, and sent no ping.
 
 ## 8. Cost
 
