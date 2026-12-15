@@ -132,7 +132,36 @@ With risk per trade `r` and stop distance `s` (as a fraction of price), notional
 Run as a separate strategy with its own ledger and metrics. It's the opposite bet to trend
 following, so combining their signals would mostly cancel. Compared side by side, by regime.
 
----
+### 4.1 What Phase 3 measured on real data (counts only, no returns)
+
+The rules are implemented with textbook parameters, fixed **before** looking at any
+returns (strategy ids `mtf_trend_momentum_orderflow@1#…` and `mean_reversion@1#…` record
+the exact parameter hash). Outcomes were deliberately not computed in Phase 3: judging
+the rules belongs in the Phase 5 backtester, with chronological splits and a test period
+that has not been looked at. Facts measured on 15m decision bars, 2018-09-01 to 2026-12-14
+(290,271 bars):
+
+| Fact | Value | Consequence |
+|---|---|---|
+| Regime mix | sideways 35%, weak bull 22%, weak bear 19%, high vol 9%, strong bull 8%, strong bear 6%, abnormal 1.1% | Trend LONG is allowed on ~30% of bars. |
+| Trend LONG signal bars | 234 (≈ 28 a year; 129 breakout, 105 pullback) | Very selective. |
+| Independent episodes (> 4h apart) | 168 (≈ 20 a year) | Far below the ~400 trades §5 needs; even a full backtest cannot show a small edge with t ≈ 2. |
+| Mean-reversion LONG signal bars / episodes | 1,580 / 658 | More observations, but heavily clustered in time. |
+| Bars blocked for exchange data gaps | 13,386 (4.6%), almost all before 2022 (the only later gap is 2023-03-24) | Older history is patchier; results from 2018-2021 rest on fewer usable bars. |
+| corr(taker-buy share, same-window return) | 0.33 (1 bar and 4 bars) | Kline order flow is only partly a restatement of price direction, so the condition adds some information. Whether it is *predictive* is untested. |
+| Correlated conditions | RSI~trigger 0.47, MACD~trigger 0.44, h1 momentum~RSI 0.36 | The nine conditions are not nine independent confirmations; ablation in Phase 5/6 should drop redundant ones. |
+
+Weaknesses found while implementing:
+
+* **Spread/slippage is not a historical condition.** Historical order books do not exist,
+  so backtests charge modelled costs; the live order-book verdict (Phase 4) is applied
+  only at decision time. Backtest and live therefore differ on this one check.
+* **Regime labels lag.** EMA 200 on 4h spans 33 days; ADX is smoothed twice. A regime
+  change is recognised days to weeks late.
+* **The abnormal filter is narrow.** It looks only at the latest 1h bar and the current
+  15m bar, so the next bars after a shock can be classified normally again.
+* **Signals cluster.** Consecutive signal bars are one trading opportunity, not several;
+  the backtester must not re-enter on every bar of an episode.
 
 ## 5. Statistical power (how long before anything can be claimed)
 

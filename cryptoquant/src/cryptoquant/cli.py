@@ -264,6 +264,72 @@ def _cmd_collect(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _signal_inputs(cfg: AppConfig, args: argparse.Namespace) -> tuple[Any, int, int]:
+    """Candle frames covering [since - warm-up, until] from the local database."""
+    from cryptoquant.core.timeutils import utc_now_ms
+    from cryptoquant.signals.pipeline import load_candle_frames, warmup_ms
+
+    engine = create_db_engine(cfg.database.url, echo=cfg.database.echo)
+    init_db(engine)
+    factory = make_session_factory(engine)
+    start = _date_ms(args.since)
+    end = _date_ms(args.until) if args.until else utc_now_ms()
+    with session_scope(factory) as s:
+        candles = load_candle_frames(s, cfg.market.symbol, start - warmup_ms(cfg), end)
+    return candles, start, end
+
+
+def _cmd_signals(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Regime and signal counts (no returns) plus an explanation of the latest bar."""
+    from cryptoquant.signals.pipeline import run_pipeline, summarize
+
+    candles, start, _ = _signal_inputs(cfg, args)
+    if any(df.empty for df in candles.values()):
+        print("no candles stored for the requested range; run backfill first", file=sys.stderr)
+        return 1
+    run = run_pipeline(cfg, candles)
+    out: dict[str, Any] = {"summary": summarize(run, start)}
+    last = len(run.frame) - 1
+    out["latest_bar"] = {
+        "open_time": ms_to_dt(int(run.frame["open_time_ms"].iloc[last])).isoformat(),
+        "regime": str(run.frame["regime"].iloc[last]),
+        "strategies": {
+            name: strat.explain(run.frame, run.signals[name], last)
+            for name, strat in run.strategies.items()
+        },
+    }
+    _print(out)
+    return 0
+
+
+def _cmd_lookahead_check(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Truncation test on real stored data; exit 2 if any output depends on the future."""
+    import random
+
+    from cryptoquant.signals.pipeline import DECISION_TF, run_pipeline, truncation_check
+
+    candles, start, end = _signal_inputs(cfg, args)
+    full = run_pipeline(cfg, candles)
+    rng = random.Random(args.seed)
+    span = (end - start) // DECISION_TF.ms
+    cuts = sorted(
+        start + rng.randrange(span) * DECISION_TF.ms + rng.choice([0, 1, 450_000])
+        for _ in range(args.cuts)
+    )
+    results = truncation_check(cfg, candles, cuts, full=full)
+    report = [
+        {
+            "cut": ms_to_dt(r.cut_ms).isoformat(),
+            "rows_compared": r.rows_compared,
+            "mismatched_columns": list(r.mismatched_columns),
+        }
+        for r in results
+    ]
+    ok = all(r.ok for r in results)
+    _print({"ok": ok, "columns_checked": len(full.frame.columns), "cuts": report})
+    return 0 if ok else 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cryptoquant", description=__doc__)
     parser.add_argument("--config", help="YAML config file (default: config/default.yaml)")
@@ -293,6 +359,14 @@ def build_parser() -> argparse.ArgumentParser:
     vd.add_argument("--until")
     co = sub.add_parser("collect", help="run the live collector")
     co.add_argument("--duration-seconds", type=float, default=None)
+    sg = sub.add_parser("signals", help="regimes and strategy signals on stored candles")
+    sg.add_argument("--since", required=True)
+    sg.add_argument("--until")
+    la = sub.add_parser("lookahead-check", help="truncation test on stored candles; exit 2 on leak")
+    la.add_argument("--since", required=True)
+    la.add_argument("--until")
+    la.add_argument("--cuts", type=int, default=10)
+    la.add_argument("--seed", type=int, default=0)
     return parser
 
 
@@ -308,6 +382,8 @@ _COMMANDS = {
     "quality-report": _cmd_quality_report,
     "verify-data": _cmd_verify_data,
     "collect": _cmd_collect,
+    "signals": _cmd_signals,
+    "lookahead-check": _cmd_lookahead_check,
 }
 
 

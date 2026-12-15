@@ -138,7 +138,7 @@ number of looks at the holdout is auditable. `macro_observations` stores data vi
 |---|---|---|
 | 1 | Skeleton, config, safety, logging, DB, docs, tests | ✅ done |
 | 2 | Binance collector (REST+WS), backfill, gap/dupe/freshness checks, metadata | ✅ done (see docs/DATA.md) |
-| 3 | Indicators, regime classifier, rule-based strategies | Truncation tests pass |
+| 3 | Indicators, regime classifier, rule-based strategies | ✅ done (truncation tests pass on synthetic and real data) |
 | 4 | Order book/microstructure, liquidity verdict, impact model | Verified on live snapshots |
 | 5 | Backtester, cost model, benchmarks, walk-forward | Benchmarks reproducible |
 | 6 | Features, labels, models, calibration | OOS results vs baselines |

@@ -174,9 +174,114 @@ class DecisionConfig(_Section):
     require_validated_model: bool = True
 
 
+class IndicatorConfig(_Section):
+    ema_fast: int = Field(50, ge=2)
+    ema_slow: int = Field(200, ge=3)
+    ema_pullback: int = Field(20, ge=2)
+    rsi_period: int = Field(14, ge=2)
+    macd_fast: int = Field(12, ge=2)
+    macd_slow: int = Field(26, ge=3)
+    macd_signal: int = Field(9, ge=2)
+    atr_period: int = Field(14, ge=2)
+    adx_period: int = Field(14, ge=2)
+    bb_period: int = Field(20, ge=2)
+    bb_std: float = Field(2.0, gt=0)
+    relvol_period: int = Field(20, ge=2)
+    breakout_lookback: int = Field(20, ge=2)
+    pivot_k: int = Field(2, ge=1)
+    flow_window_bars: int = Field(4, ge=1)
+    ema_slope_bars: int = Field(3, ge=1)
+    return_vol_window: int = Field(96, ge=10)
+    gap_lookback_bars: int = Field(50, ge=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> IndicatorConfig:
+        if self.ema_fast >= self.ema_slow:
+            raise ValueError("ema_fast must be shorter than ema_slow")
+        if self.macd_fast >= self.macd_slow:
+            raise ValueError("macd_fast must be shorter than macd_slow")
+        return self
+
+
+class RegimeConfig(_Section):
+    adx_trend_min: float = Field(20.0, ge=0, le=100)
+    adx_strong_min: float = Field(25.0, ge=0, le=100)
+    high_vol_percentile: float = Field(0.9, gt=0.5, le=1.0)
+    vol_percentile_window_bars: int = Field(2190, ge=10)
+    vol_percentile_min_bars: int = Field(540, ge=10)
+    abnormal_tr_atr_mult: float = Field(4.0, gt=1)
+    abnormal_return_sigma: float = Field(6.0, gt=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> RegimeConfig:
+        if self.adx_strong_min < self.adx_trend_min:
+            raise ValueError("adx_strong_min must be >= adx_trend_min")
+        if self.vol_percentile_min_bars > self.vol_percentile_window_bars:
+            raise ValueError("vol_percentile_min_bars exceeds vol_percentile_window_bars")
+        return self
+
+
+RegimeName = Literal[
+    "strong_bullish",
+    "weak_bullish",
+    "strong_bearish",
+    "weak_bearish",
+    "sideways",
+    "high_volatility",
+    "abnormal",
+    "unknown",
+]
+# Never tradable: the spec forbids forcing trades in abnormal markets, and "unknown"
+# means the inputs were missing.
+_NEVER_TRADABLE = frozenset({"abnormal", "unknown"})
+
+
+class TrendStrategyConfig(_Section):
+    allowed_regimes: tuple[RegimeName, ...] = ("strong_bullish", "weak_bullish")
+    vwap_recovery_bars: int = Field(4, ge=1)
+    rsi_min: float = Field(50.0, ge=0, le=100)
+    rsi_max: float = Field(70.0, ge=0, le=100)
+    relvol_min: float = Field(1.2, ge=0)
+    taker_buy_ratio_min: float = Field(0.52, ge=0, le=1)
+    pullback_atr_tolerance: float = Field(0.25, ge=0)
+    require_entry_trigger: bool = True
+
+    @model_validator(mode="after")
+    def _check(self) -> TrendStrategyConfig:
+        bad = (set(self.allowed_regimes) & _NEVER_TRADABLE) | (
+            set(self.allowed_regimes) & {"sideways"}
+        )
+        if bad:
+            raise ValueError(f"trend strategy may not trade in regimes {sorted(bad)}")
+        if not self.allowed_regimes:
+            raise ValueError("allowed_regimes is empty")
+        if self.rsi_min >= self.rsi_max:
+            raise ValueError("rsi_min must be below rsi_max")
+        return self
+
+
+class MeanReversionConfig(_Section):
+    allowed_regimes: tuple[RegimeName, ...] = ("sideways",)
+    rsi_max: float = Field(30.0, ge=0, le=100)
+    bb_pct_b_max: float = 0.0
+    vwap_dev_atr_min: float = Field(1.5, ge=0)
+    relvol_min: float = Field(1.0, ge=0)
+
+    @model_validator(mode="after")
+    def _check(self) -> MeanReversionConfig:
+        bad = set(self.allowed_regimes) & _NEVER_TRADABLE
+        if bad:
+            raise ValueError(f"mean reversion may not trade in regimes {sorted(bad)}")
+        if not self.allowed_regimes:
+            raise ValueError("allowed_regimes is empty")
+        return self
+
+
 class StrategyConfig(_Section):
-    primary: str
-    experimental: tuple[str, ...] = ()
+    primary: Literal["mtf_trend_momentum_orderflow"] = "mtf_trend_momentum_orderflow"
+    experimental: tuple[Literal["mean_reversion"], ...] = ()
+    trend: TrendStrategyConfig = TrendStrategyConfig()
+    mean_reversion: MeanReversionConfig = MeanReversionConfig()
 
 
 class MLConfig(_Section):
@@ -288,6 +393,8 @@ class AppConfig(_Section):
     costs: CostConfig
     risk: RiskConfig
     decision: DecisionConfig
+    indicators: IndicatorConfig = IndicatorConfig()
+    regime: RegimeConfig = RegimeConfig()
     strategy: StrategyConfig
     ml: MLConfig
     news: NewsConfig

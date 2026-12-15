@@ -78,3 +78,47 @@ mypy strict are clean.
   for Phase 3.
 - After the collector stops, the quality gate reports `data_stale` by design; `collect` now
   reports the last heartbeat taken while streaming.
+
+## Phase 3: Indicators, regimes and rule-based strategies (2026-12-15)
+
+**Implemented**
+- `indicators/core.py`: EMA, Wilder RSI/ATR/ADX(+DI/-DI), MACD, Bollinger, UTC-session
+  VWAP, relative volume (current bar excluded), realized volatility, rolling percentile,
+  taker-buy ratio and delta, breakouts (current bar excluded), swing-pivot market
+  structure (pivot recorded only when confirmed, k bars later), gap flags.
+- `indicators/frames.py`: per-timeframe indicator frames and multi-timeframe alignment.
+  A higher-timeframe bar is joined only once it has closed; stale joins become NaN.
+- `regime/classifier.py`: unknown > abnormal > high volatility > strong/weak bull/bear >
+  sideways, from 4h trend, ADX, DI, structure and ATR% percentile, 1h true range and 15m
+  return z-score.
+- `signals/`: `mtf_trend_momentum_orderflow` (primary) and `mean_reversion`
+  (experimental), evaluated separately. Every condition is its own column; blocks are
+  reported as `insufficient_data`, `data_gap` or `regime_not_allowed`; `explain()` gives
+  supporting and contradicting conditions per bar. SHORT is computed as research output
+  only. Each strategy has a reproducible id `name@version#config-hash`.
+- CLI: `signals`, `lookahead-check`. Config sections `indicators`, `regime`,
+  `strategy.trend`, `strategy.mean_reversion` (strategies may not trade in abnormal or
+  unknown regimes; the trend strategy may not trade sideways).
+
+**Tests**: 177 offline tests pass (64 new); ruff and mypy strict clean (pandas-stubs
+added). Indicators match TA-Lib, used as an independent reference, to ~1e-11.
+
+**Checks on real data**
+- Indicators vs TA-Lib on real 1h candles: identical warm-up rows, max difference
+  3e-11 (Bollinger 2e-8 from TA-Lib's variance formula).
+- `lookahead-check` 2018-2026, 12 random cuts (some inside a 4h bar): all 70 columns
+  identical for every row before each cut.
+- Signal counts since 2018-09: see `docs/RESEARCH_NOTES.md` §4.1.
+
+**Bug found and fixed**: exchange data gaps were first folded into the `abnormal` regime
+with a 200-bar window, which labelled 19% of all bars abnormal (up to 46% of 2018). Gaps
+are now a separate `data_gap` block with a 50-bar window; genuine abnormal markets are
+1.1% of bars.
+
+**Assumptions / open issues**
+- All thresholds are textbook defaults and were not fitted. Returns were not looked at.
+- Spread/slippage is only checked live (Phase 4); backtests will use the cost model.
+- Kline taker-buy volume is used as historical order flow; book-based OBI/OFI exists only
+  from live collection.
+- The trend strategy produces ~20 independent episodes a year: too few for a strong
+  statistical test on its own.

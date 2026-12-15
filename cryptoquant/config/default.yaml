@@ -108,9 +108,56 @@ decision:
   # Model must have been validated out-of-sample to drive decisions.
   require_validated_model: true
 
+# Indicator periods. Defaults are the textbook values; none were tuned on data.
+indicators:
+  ema_fast: 50
+  ema_slow: 200
+  ema_pullback: 20
+  rsi_period: 14
+  macd_fast: 12
+  macd_slow: 26
+  macd_signal: 9
+  atr_period: 14
+  adx_period: 14
+  bb_period: 20
+  bb_std: 2.0
+  relvol_period: 20
+  breakout_lookback: 20
+  pivot_k: 2                     # swing pivot confirmed k bars later
+  flow_window_bars: 4            # taker-flow window on the decision timeframe
+  ema_slope_bars: 3
+  return_vol_window: 96          # trailing bars for the return z-score
+  # No signal ("data_gap") while an exchange gap lies within this many bars on any
+  # pipeline timeframe (15m: 12.5h, 1h: ~2 days, 4h: ~8 days).
+  gap_lookback_bars: 50
+
+regime:
+  adx_trend_min: 20.0
+  adx_strong_min: 25.0
+  high_vol_percentile: 0.90      # 4h ATR% percentile over the trailing window
+  vol_percentile_window_bars: 2190   # ~1 year of 4h bars
+  vol_percentile_min_bars: 540       # ~90 days before the percentile is trusted
+  abnormal_tr_atr_mult: 4.0      # 1h true range vs previous ATR
+  abnormal_return_sigma: 6.0     # decision-bar |log return| vs trailing sigma
+
 strategy:
   primary: mtf_trend_momentum_orderflow
   experimental: [mean_reversion]
+  trend:
+    allowed_regimes: [strong_bullish, weak_bullish]
+    vwap_recovery_bars: 4        # price was below VWAP within this window, now above
+    rsi_min: 50.0
+    rsi_max: 70.0
+    relvol_min: 1.2
+    taker_buy_ratio_min: 0.52
+    pullback_atr_tolerance: 0.25
+    require_entry_trigger: true  # breakout or pullback required
+  mean_reversion:
+    allowed_regimes: [sideways]
+    rsi_max: 30.0
+    bb_pct_b_max: 0.0            # close at/below the lower band
+    vwap_dev_atr_min: 1.5        # close at least 1.5 ATR below VWAP
+    relvol_min: 1.0
 
 ml:
   random_seed: 42

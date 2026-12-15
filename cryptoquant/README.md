@@ -2,8 +2,8 @@
 
 Quantitative research and **paper-trading** system for BTC/USDT spot on Binance.
 
-> **Status: Phase 2 of 10 (market data) complete.** Data collection and verification
-> work against live Binance; no strategy or model exists yet. Nothing in this project has demonstrated profitability, and nothing will be
+> **Status: Phase 3 of 10 (indicators, regimes, rule-based strategies) complete.**
+> Signals are computed but have not been backtested; no model exists yet. Nothing in this project has demonstrated profitability, and nothing will be
 > claimed without statistically credible out-of-sample and forward-test evidence.
 >
 > **Real-money trading is not implemented.** Even with every live flag set, the safety
@@ -66,6 +66,10 @@ cryptoquant verify-data --since 2024-01-01               # cross-checks + descri
 cryptoquant quality-report                                # exit 0 = data fit for a decision
 cryptoquant collect                                       # live collector (Ctrl-C to stop)
 cryptoquant collect --duration-seconds 600
+
+# Indicators, regimes, strategies (local database only)
+cryptoquant signals --since 2024-01-01        # regime and signal counts + latest bar explained
+cryptoquant lookahead-check --since 2018-01-01 --cuts 12   # exit 2 if anything uses future data
 ```
 
 Network hosts needed: `data-api.binance.vision`, `data-stream.binance.vision`,
