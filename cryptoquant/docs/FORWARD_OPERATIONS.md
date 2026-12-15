@@ -145,11 +145,59 @@ slot also regenerates:
 
 Both reports are committed to `forward-ledger`.
 
-## 7. Cost
+## 7. Pre-launch test results (2026-12-15, GitHub-hosted `ubuntu-24.04` runners)
 
-- **Runner time:** each run takes about 3-4 runner-minutes: install about 1 min, the
-  frozen step about 100 s (90 s of it the order-book observation), plus commit and push.
-  At 6 runs a day that is about 180 runs and roughly **600-700 runner-minutes a month**.
+The infrastructure was tested on `forward-ledger-test` with 13 workflow runs that
+pushed, plus one cancelled run, image `20261129.29.1`, Python 3.13.18. The production
+branch `forward-ledger` was not touched: it is still `40e69bb`.
+
+| Test | Run | Outcome |
+|---|---|---|
+| Fresh runner, restore, step, save, push (`normal`) | 49469218072 | ok; ledger committed by `github-actions[bot]` |
+| Duplicate execution (`duplicate`) | 49469676704 | ok; the second step in the same job added no candles |
+| Interrupted step (`interrupt`, SIGKILL after 40 s) | 49470258876 | ok; ledger valid; the retry succeeded |
+| Truncated write (`corrupt`) | 49470788729 | Discarded, committed ledger restored, alert raised |
+| Rewrite of a committed record (`rewrite`) | 49471135633 | Discarded by the append-only rule, alert raised |
+| Changed parameter (`fingerprint`) | 49471472440 | Refused by the preflight; the step also refused (exit 3) |
+| Edited frozen source on the runner (`tamper`) | 49471624757 | Refused (code diff, untracked change and fingerprint); the step also refused |
+| Network down for the first attempt (`netflaky`) | 49471762761 | ok on the second attempt |
+| Network down for all attempts (`netfail`) | 49472328033 | `failed` recorded and pushed, alert raised |
+| Recovery after the failure | 49472876316 | ok |
+| Two runs queued together | 49473357420, 49473362740 | Serialised: the second started 3 s after the first ended; both ok |
+| Job cancelled mid-step (runner loss) | 49474009638 | Nothing pushed, ledger artifact kept (85 KB, 7 days), alert raised |
+| Recovery after the cancellation | 49474300186 | ok |
+
+Across those runs:
+
+- **Integrity:** all 29 ledger commits on the test branch were checked pairwise for
+  append-only growth, with **0 violations**. The final ledger has no structural
+  problems and no duplicate candles.
+- **Binance:** REST was reachable from the runners, with clock offset about 1 ms and a
+  round trip of about 110 ms.
+- **Book observation:** every one of the 11 completed observations ran the full 90 s,
+  with 14,942-35,467 WebSocket messages each, the book synced, no sequence gaps and no
+  corruption. The liquidity gate passed 10 of 11 observations; 1 was a genuine
+  `volatile_book` veto.
+- **Timing:**
+  - The frozen step took 97-103 s; the median was 100.7 s.
+  - The whole job took about 2 min 10 s to 2 min 35 s; the duplicate test took 4 min 9 s.
+  - Installing the pinned dependencies took about 31 s.
+- **Billing:** the run-timing API reported `billable: 0 ms` for every run.
+- **Not testable before launch:**
+  - These runs happened more than 60 minutes after the 04:00 slot, so all were
+    correctly flagged `late`.
+  - No forward 4h bar had closed yet, so no decision or paper order was involved.
+  - Duplicate protection for decisions and fills is covered by the offline tests
+    (`tests/test_forward.py`).
+  - Missed-slot counting is covered by `tests/test_forward_ci.py`, because it needs gaps
+    of hours.
+
+## 8. Cost
+
+- **Runner time:** a measured job takes 2 min 10 s to 2 min 35 s. GitHub rounds each
+  job up to whole minutes, so that is 3 billable-equivalent minutes. At 6 runs a day,
+  about 183 a month, that is about **550 runner-minutes a month**, about 1,650 over
+  12 weeks. Weekly report runs add a few seconds.
 - **Price:** the repository is **public**, and GitHub states that standard GitHub-hosted
   runners are free in public repositories. The cost is therefore **$0**. For comparison
   only: a private repository would draw about $4 a month at the documented $0.006 per
@@ -160,7 +208,7 @@ Both reports are committed to `forward-ledger`.
 - **Public repository:** the ledger, reports and run logs are publicly visible. No
   secret is used or stored.
 
-## 8. Launch (only after the owner's explicit approval)
+## 9. Launch (only after the owner's explicit approval)
 
 1. **Protect the ledger branch.** In Settings > Rules > Rulesets, create a branch
    ruleset targeting `forward-ledger` with "Restrict deletions" and "Block force
@@ -171,7 +219,9 @@ Both reports are committed to `forward-ledger`.
 3. **Enable the switch.** In Settings > Secrets and variables > Actions > Variables,
    create the repository variable `FORWARD_EXPERIMENT_ENABLED` = `true`.
 4. **Put the workflow on `main`.** Add `.github/workflows/forward-step.yml` to `main`,
-   byte-identical to the copy on `forward-ledger`. Make this commit yourself (or merge
+   byte-identical to the copy on `forward-ledger` (tested at commit `40e69bb`). For
+   example, on GitHub open the file on branch `forward-ledger`, copy its raw content,
+   then on `main` use Add file > Create new file with the same path. Make this commit yourself (or merge
    it yourself), so GitHub sends you the failure emails for scheduled runs.
 5. **Optional: run it once now.** Actions > "Forward experiment (paper only)" > Run
    workflow, on `main`. Otherwise the first run is the next `:05` slot.
@@ -193,7 +243,7 @@ after 60 days without repository activity, and 12 weeks is longer than that. Che
 Actions tab around week 7. If the workflow was disabled, re-enable it, or make any
 commit to `main`. A disabled workflow cannot alert, so this check is manual.
 
-## 9. Testing the infrastructure
+## 10. Testing the infrastructure
 
 Push a change to `cryptoquant/ops/TEST_SCENARIO` on `forward-ledger-test`. The workflow
 then runs in test mode, against that branch only. The scenarios are test-only fault
