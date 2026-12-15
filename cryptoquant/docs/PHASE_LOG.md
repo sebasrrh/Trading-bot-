@@ -270,7 +270,7 @@ except the episode count. Neither advances to live-data paper trading as a candi
 * `risk/gate.py`: the paper risk gate. It applies the drawdown halt, daily loss limit and loss-streak cooldown. Exits are never blocked.
 * New CLI commands: `forward-freeze`, `forward-step`, `forward-report`. New `forward:` config section.
 
-**Tests**: 263 offline tests pass (11 new), and ruff and mypy strict are clean. The new tests cover:
+**Tests**: 264 offline tests pass (12 new), and ruff and mypy strict are clean. The new tests cover:
 * the fingerprint changing on any parameter change;
 * the rule equal to a direct EMA calculation;
 * no use of unclosed or pre-forward bars;
@@ -292,6 +292,8 @@ except the episode count. Neither advances to live-data paper trading as a candi
 * A second run appended nothing.
 
 **Bug found by the smoke test.** `connected_at_end` was read after the session was stopped, so it was always false. It was replaced by `connected_at_check`. This was fixed before the freeze.
+
+**Bug found by the first real run** (before the forward start). The 15m series was flagged `stale` before the forward window began, when no 15m bar is expected yet. The check is in fingerprinted code. The first freeze (04:20 UTC, commit 9473cac, fingerprint `e9d8fe76…`) was therefore **discarded** and the experiment re-frozen after the fix. At that point no forward bar had opened, and the discarded ledger held only warm-up candles and one monitoring run. A regression test was added.
 
 **Assumptions**:
 * 18 MXN/USDT.

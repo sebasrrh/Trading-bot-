@@ -333,3 +333,13 @@ def test_drawdown_halt_forces_exit_and_blocks_entries(tmp_path: Path, cfg: AppCo
     assert any(e["type"] == "drawdown_halt" for e in ledger.read_jsonl("events.jsonl"))
     # Later entry signals (if any) are recorded as vetoed by the halt, never filled.
     assert all(f["status"] == "rejected" and "drawdown_halt" in f["reasons"] for f in fills[2:])
+
+
+def test_no_stale_flag_before_the_forward_start(tmp_path: Path, cfg: AppConfig) -> None:
+    c = small_cfg(cfg)
+    ledger = setup(tmp_path, c)
+    run = run_at(c, ledger, FakeObserver(), FSTART - 20 * 60_000)
+    assert run["data"]["h4"]["stale"] is False and run["data"]["m15"]["stale"] is False
+    assert run["decisions_appended"] == 0
+    assert not ledger.read_jsonl("events.jsonl")
+    assert not ledger.read_candles(M15)

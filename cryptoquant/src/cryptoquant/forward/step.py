@@ -227,7 +227,8 @@ class ForwardStep:
                 }
             )
         latest = new[-1].open_time_ms if new else last_stored
-        stale = latest < last_closed
+        # Nothing is expected before the series starts (15m before the forward start).
+        stale = last_closed >= start_ms and latest < last_closed
         if stale:
             self.events.append(
                 {
