@@ -1,2 +1,3 @@
 {"action":"no_trade","bar_open_ms":1797321600000,"close":45349.48,"decision_at_ms":1797336000000,"ema_fast":47836.60269447494,"ema_slow":56440.57206247034,"provenance":"forward","record_delay_ms":16373129,"recorded_at_ms":1797352373129,"state_long":false}
 {"action":"no_trade","bar_open_ms":1797336000000,"close":45062.89,"decision_at_ms":1797350400000,"ema_fast":47727.82964763279,"ema_slow":56327.36129567959,"provenance":"forward","record_delay_ms":1973129,"recorded_at_ms":1797352373129,"state_long":false}
+{"action":"no_trade","bar_open_ms":1797350400000,"close":45474.36,"decision_at_ms":1797364800000,"ema_fast":47639.4582889021,"ema_slow":56219.37123303602,"provenance":"forward","record_delay_ms":1972897,"recorded_at_ms":1797366772897,"state_long":false}
