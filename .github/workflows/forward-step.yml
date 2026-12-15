@@ -103,7 +103,7 @@ jobs:
 
       - name: Keep the unpushed ledger for manual recovery
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: forward-ledger-run-${{ github.run_id }}-${{ github.run_attempt }}
           path: cryptoquant/forward_ledger
