@@ -350,3 +350,6 @@ injections, ignored in production mode:
 | `tamper` | a frozen source file is edited on the runner | Refused |
 | `netflaky` | no network on the first attempt | The retry succeeds |
 | `netfail` | no network on every attempt | Status `failed`, alert raised, the next run recovers |
+| `tmpleft` | a partial `paper_state.json.tmp` is left, as when a runner is killed inside an atomic write | Rejected as an unexpected file, run discarded, temp file removed |
+| `pushfail` | every push fails while the remote stays readable | 4 tries, then `push failed`; exit 1, `/fail` heartbeat in production, artifact kept, next run recovers |
+| `report` | forces the weekly reports | Both reports regenerated and committed |

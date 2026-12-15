@@ -312,3 +312,53 @@ def test_heartbeat_delivery_failure_warns_without_leaking(tmp_path: Path) -> Non
     assert r.returncode == 0 and pings == [FAKE_URL]
     assert "::warning title=Heartbeat ping failed::" in r.stdout
     assert FAKE_URL not in r.stdout + r.stderr + summary
+
+
+# --- ledger hygiene: only known record files may be committed ----------------------------
+
+
+@pytest.mark.parametrize(
+    "name", ["paper_state.json.tmp", "decisions.jsonl.tmp", "notes.txt", ".DS_Store"]
+)
+def test_unexpected_files_are_rejected(name: str) -> None:
+    """An interrupted write_json_atomic leaves `<file>.tmp`; it must never reach the
+    authoritative ledger (`git add forward_ledger/` would otherwise commit it)."""
+    cur = dict(base())
+    cur[name] = b"{}"
+    probs = ci.ledger_problems(base(), cur)
+    assert any(name in p and "unexpected" in p for p in probs)
+
+
+def test_ledger_subdirectory_is_rejected(tmp_path: Path) -> None:
+    root = tmp_path / "forward_ledger"
+    (root / "nested").mkdir(parents=True)
+    (root / "nested" / "x.jsonl").write_bytes(b"{}\n")
+    (root / "runs.jsonl").write_bytes(b'{"a": 1}\n')
+    probs = ci.ledger_problems({}, ci.working_ledger(root))
+    assert any("nested/" in p and "unexpected" in p for p in probs)
+
+
+def test_leftover_temp_file_is_removed_by_restore(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Simulates a runner killed inside write_json_atomic during the final attempt: the
+    run is discarded and the restore removes the stray temp file."""
+    repo = tmp_path / "repo"
+    led = repo / "cryptoquant" / "forward_ledger"
+    led.mkdir(parents=True)
+    for name, data in base().items():
+        (led / name).write_bytes(data)
+
+    def g(*a: str) -> None:
+        subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)
+
+    g("init", "-q")
+    g("add", "-A")
+    g("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "c")
+    monkeypatch.chdir(repo / "cryptoquant")
+    (led / "paper_state.json.tmp").write_bytes(b'{"cash": 9')
+    (led / "decisions.jsonl").write_bytes(base()["decisions.jsonl"] + b'{"bar_open_ms": 2}\n')
+    snap = ci.committed_ledger()
+    assert ci.ledger_problems(snap, ci.working_ledger())
+    ci.restore_ledger()
+    assert ci.working_ledger() == base()
