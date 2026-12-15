@@ -377,3 +377,36 @@ except the episode count. Neither advances to live-data paper trading as a candi
 
 **Healthchecks.io:** the check's settings are UNVERIFIED (no API access). Details are in `docs/FORWARD_OPERATIONS.md` §11.
 
+
+## Phase 7: read-only dashboard (2026-12-15, dashboard only; production not started)
+
+**Delivered:** `cqdash/`, served with `python -m cqdash`.
+
+* It has seven pages: Overview, Live Signals, Trade History with trade detail,
+  Performance, Risk, System Health, and Data & Methods.
+* It reads the production, test and snapshot ledgers through read-only git plumbing or
+  plain directory reads.
+* It computes every figure with the frozen report and backtest functions, so it is not a
+  second source of truth.
+* It adds no dependencies: standard library and vanilla JS only.
+* It lives outside `src/`, so the frozen paths and the fingerprint are unchanged.
+* Details are in `docs/DASHBOARD.md`.
+
+**Record classes:** forward, test (by the `TEST_LEDGER` marker, not by provenance) and
+historical reconstruction (in-sample, labelled, never shown as live). Open and closed
+trades and signals without trades are kept separate. Unsupported figures (SHORT,
+confidence, R multiples, heartbeat state) are N/A with the reason.
+
+**Tests:** 321 offline tests pass: the 298 existing ones and 23 new in
+`tests/test_cqdash.py`. They cover:
+* parsing, invalid, duplicate and truncated rows, and the empty ledger;
+* trade reconstruction and the P&L, win rate, PF, drawdown and period metrics;
+* that the JS and Python metrics match;
+* historical, forward and test classification;
+* sanitising;
+* the HTTP surface;
+* read-only behaviour.
+
+**State at delivery:** the production ledger holds no workflow run, so the experiment
+shows as NOT STARTED and the forward figures are N/A. `FORWARD_EXPERIMENT_ENABLED`, the
+workflows and `main` were not changed.

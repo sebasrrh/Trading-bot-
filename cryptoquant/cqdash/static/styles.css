@@ -305,3 +305,5 @@ input[type="date"].btn { color: var(--ink); color-scheme: dark; }
 .top .crumb { flex: 0 1 auto; }
 .content:focus { outline: none; }
 .tbl-wrap.free { max-height: none; }
+.panel-h h2 { white-space: nowrap; }
+.tbl-wrap table.t th, .tbl-wrap table.t td { padding-left: 8px; padding-right: 8px; }

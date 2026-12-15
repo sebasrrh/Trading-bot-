@@ -458,7 +458,6 @@ function tradeTable(rows) {
     { key: "exit_time_ms", label: "Exit (UTC)", render: (r) => (r.status === "open" ? pill("open", "open") : fmtTime(r.exit_time_ms)) },
     { key: "exit_price", label: "Exit px", num: true, render: (r) => fmtPrice(r.exit_price) },
     { key: "qty", label: "Size BTC", num: true, render: (r) => fmtQty(r.qty) },
-    { key: "notional", label: "Notional", num: true, render: (r) => fmtQuote(r.notional) },
     { key: "fees", label: "Fees", num: true, render: (r) => fmtQuote(r.fees) },
     { key: "gross_pnl", label: "Gross", num: true, render: (r) => fmtQuote(r.gross_pnl, { sign: true }), cls: (r) => signClass(r.gross_pnl) },
     { key: "net_pnl", label: "Net", num: true, render: (r) => fmtQuote(r.net_pnl, { sign: true }), cls: (r) => signClass(r.net_pnl) },
@@ -568,7 +567,7 @@ function pagePerformance() {
         { key: "k", label: "Asset · timeframe" }, { key: "trades", label: "Trades", num: true }, { key: "net", label: "Net P&L", num: true, render: (r) => fmtQuote(r.net, { sign: true }), cls: (r) => signClass(r.net) }, { key: "note", label: "Note", render: (r) => h("span", { class: "note" }, r.note) },
       ], [{ k: "BTC/USDT · 4h", trades: m.trades ?? 0, net: m.net_pnl, note: "The protocol trades a single asset on a single decision timeframe; no breakdown exists." }], { cls: "short" }))),
     b.official_report && b.official_report.results && Object.keys(b.official_report.results).length && st.scope === "forward"
-      ? panel("Official frozen report", { flush: true, sub: "forward/report.py build() on this snapshot - the protocol's own figures" }, officialTable(b.official_report)) : null,
+      ? panel("Official frozen report", { flush: true, sub: "forward/report.py build() on this snapshot - the protocol's own figures; its drawdown is measured on daily equity, so it can differ from the intraday figure above" }, officialTable(b.official_report)) : null,
   ];
 }
 
