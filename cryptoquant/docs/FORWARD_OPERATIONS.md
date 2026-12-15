@@ -13,6 +13,7 @@ changes it, and no file listed here is part of the experiment fingerprint.
 | Driver | `cryptoquant/ops/forward_ci.py` | Preflight, frozen step with bounded retries, ledger verification, ops record, commit, push |
 | Dependency lock | `cryptoquant/ops/requirements-forward.lock` | Exact runtime library versions of the freeze environment (Python 3.13), installed `--no-deps` |
 | Production ledger | branch **`forward-ledger`**, directory `cryptoquant/forward_ledger/` | The only authoritative forward record |
+| Heartbeat (optional) | repository secret `FORWARD_HEARTBEAT_URL` | External dead-man's switch: each production run pings it; silence means no run |
 | Test ledger | branch **`forward-ledger-test`** (contains `forward_ledger/TEST_LEDGER`) | Infrastructure tests only. Never merged, never reported as forward evidence |
 
 The `forward_ledger/` directory on the development branch is a snapshot from the day of
@@ -50,6 +51,21 @@ check, independently of the driver.
 - The frozen step still enforces the protocol's 60-minute execution window. A run that
   starts more than 60 minutes after its 4h close cannot fill a paper order for that
   decision: the step records `no_run_within_delay`. The driver flags the run `late`.
+- **Is the window achievable?** The step decides about 2.2 min after the job starts:
+  checkout, Python and the pinned install take about 35 s, and the preflight runs before
+  the step's decision. The 90 s book observation comes after the decision time. A run
+  therefore stays inside the window if GitHub starts it no more than about 57 minutes
+  after the cron time, which is 62 minutes after the close.
+  - `:05` avoids the documented top-of-hour peak.
+  - This repository has no scheduled-run history, so the real lag cannot be measured
+    before launch. Every run records `schedule_lag_s`, and the ops report shows its
+    median and maximum.
+  - A **dropped** run, not a slow one, is the realistic risk: it costs that decision's
+    order.
+  - If the first two weeks show dropped or late runs, a backup cron slot (for example
+    `35 0,4,8,12,16,20 * * *`) can be added as an operations-only change outside the
+    fingerprint. The step is idempotent, so a second run in a slot adds no records. This
+    needs the owner's approval.
 
 A production run needs **all three** of these conditions:
 
@@ -130,12 +146,22 @@ Each `ops.jsonl` row records:
   order and reasons, liquidity verdict, WebSocket counters, data flags.
 - **Outcome:** rows appended per file, discards, final status.
 
-**Alerts.** A failure, refusal, cancellation or missed slot comments on one open issue,
-"Forward experiment alert", created if none is open. GitHub also emails the cron's
-last editor about failed scheduled runs.
+**Alerts.** There are three channels:
+
+1. **Issue alert.** A failure, refusal, cancellation or missed slot comments on one
+   open issue, "Forward experiment alert", created if none is open.
+2. **GitHub email.** GitHub emails failed scheduled runs to the user who created the
+   workflow. If the workflow is later re-enabled, the emails go to whoever re-enabled it.
+3. **Heartbeat.** Each production run pings `FORWARD_HEARTBEAT_URL`; a run whose status
+   is not `ok` pings `<url>/fail`. Use, for example, a healthchecks.io check with a 4 h
+   period and 1 h grace. This is the only channel that detects **absence**: the 60-day
+   auto-disable, a dropped schedule, an Actions outage, or the switch being turned off.
+   A disabled workflow cannot raise an issue or send a failure email.
 
 **Reports.** Every job writes a summary on the run page. The run for the Monday 00:00 UTC
-slot also regenerates:
+slot also regenerates the reports below. If that run is dropped or fails, the next
+scheduled run catches up: a report is due whenever none succeeded in the last 7 days.
+The first scheduled run after launch therefore also writes one.
 
 - `docs/FORWARD_REPORT.md`, from the frozen `forward-report`: decisions, performance against
   buy-and-hold and no-trade, execution accuracy, data quality and WebSocket reliability.
@@ -148,8 +174,10 @@ Both reports are committed to `forward-ledger`.
 ## 7. Pre-launch test results (2026-12-15, GitHub-hosted `ubuntu-24.04` runners)
 
 The infrastructure was tested on `forward-ledger-test` with 13 workflow runs that
-pushed, plus one cancelled run, image `20261129.29.1`, Python 3.13.18. The production
-branch `forward-ledger` was not touched: it is still `40e69bb`.
+pushed, plus one cancelled run, image `20261129.29.1`, Python 3.13.18. No workflow run
+wrote to the production branch `forward-ledger`. Before the launch it was fast-forwarded,
+without force, from the infrastructure commit `40e69bb` to the re-tested version. Its
+ledger is still the freeze-day snapshot.
 
 | Test | Run | Outcome |
 |---|---|---|
@@ -192,6 +220,21 @@ Across those runs:
   - Missed-slot counting is covered by `tests/test_forward_ci.py`, because it needs gaps
     of hours.
 
+**Re-test after the infrastructure update (commits `1c77067`, `56be6aa`).** The
+heartbeat, the weekly catch-up and Node 24 actions (`checkout@v5`, `setup-python@v6`,
+`upload-artifact@v6`) were added and then re-tested on runners:
+
+| Test | Run | Outcome |
+|---|---|---|
+| Forced weekly report (`report`) | 49476076959 | ok; `FORWARD_REPORT.md` and `FORWARD_OPS_REPORT.md` generated and committed |
+| Truncated write (`corrupt`) | 49476437946 | Discarded, alert raised. `upload-artifact@v5` still targeted Node 20, so it was upgraded to v6 |
+| Normal | 49476802981 | ok |
+| Truncated write (`corrupt`), `upload-artifact@v6` | 49477785328 | Discarded, artifact kept (86 KB), alert raised, **no deprecation warning** |
+
+The heartbeat step's shell logic was tested locally in three cases: `ok` pings the URL,
+any other status pings `/fail`, and the step is skipped when no secret is set. In test
+mode the step is skipped by design. The test alert issues #1-#3 were closed.
+
 ## 8. Cost
 
 - **Runner time:** a measured job takes 2 min 10 s to 2 min 35 s. GitHub rounds each
@@ -210,38 +253,69 @@ Across those runs:
 
 ## 9. Launch (only after the owner's explicit approval)
 
-1. **Protect the ledger branch.** In Settings > Rules > Rulesets, create a branch
-   ruleset targeting `forward-ledger` with "Restrict deletions" and "Block force
-   pushes". Do not require pull requests, because the workflow pushes directly.
-2. **Allow write access.** In Settings > Actions > General, keep Actions enabled. Under
+1. **Protect the ledger branch (required).** In Settings > Rules > Rulesets, choose
+   New ruleset > New branch ruleset:
+   - Name: `forward-ledger`; Enforcement status: Active.
+   - Target branches: Add target > Include by pattern > `forward-ledger`.
+   - Rules: keep **Restrict deletions** and **Block force pushes** checked. Leave every
+     other rule unchecked, especially "Require a pull request" and "Restrict updates",
+     because the workflow pushes directly.
+   - Leave the bypass list empty.
+2. **Heartbeat (strongly recommended).** Create a check at a heartbeat service, for
+   example healthchecks.io, with period 4 h and grace 1 h, and set it to notify you by
+   email. Store its ping URL as the repository **secret** `FORWARD_HEARTBEAT_URL` in
+   Settings > Secrets and variables > Actions > Secrets. It is a monitoring URL, not a
+   trading credential.
+3. **Allow write access.** In Settings > Actions > General, keep Actions enabled. Under
    "Workflow permissions", allow write access, or rely on the workflow's explicit
    `permissions:` block if your settings permit it.
-3. **Enable the switch.** In Settings > Secrets and variables > Actions > Variables,
+4. **Enable the switch.** In Settings > Secrets and variables > Actions > Variables,
    create the repository variable `FORWARD_EXPERIMENT_ENABLED` = `true`.
-4. **Put the workflow on `main`.** Add `.github/workflows/forward-step.yml` to `main`,
-   byte-identical to the copy on `forward-ledger` (tested at commit `40e69bb`). For
+5. **Put the workflow on `main`.** Add `.github/workflows/forward-step.yml` to `main`,
+   byte-identical to the copy on `forward-ledger`, which is the tested version. For
    example, on GitHub open the file on branch `forward-ledger`, copy its raw content,
    then on `main` use Add file > Create new file with the same path. Make this commit yourself (or merge
    it yourself), so GitHub sends you the failure emails for scheduled runs.
-5. **Optional: run it once now.** Actions > "Forward experiment (paper only)" > Run
+6. **Check that the workflow is enabled.** In the Actions tab, open "Forward experiment
+   (paper only)". If GitHub shows it as disabled, select Enable workflow.
+7. **Optional: run it once now.** Actions > "Forward experiment (paper only)" > Run
    workflow, on `main`. Otherwise the first run is the next `:05` slot.
-6. **Check the first run.** Open its summary and confirm all of these:
+8. **Check the first run.** Open its summary and confirm all of these:
    - status `ok`;
    - fingerprint verified;
-   - a new commit on `forward-ledger`.
+   - a new commit on `forward-ledger`;
+   - a heartbeat ping received, if configured.
 
-**Effect of a late launch.** The forward start stays 2026-12-15 08:00 UTC. The first
-production run records every 4h decision since then, with its true recording delay. No
-paper order can be backdated: those decisions show as untimely in the coverage figures.
+**Effect of the launch time.** The forward start stays 2026-12-15 08:00 UTC and is not
+moved. The first forward bar closes at 12:00 UTC, and its order window ends at
+13:00 UTC.
+
+- **Launch before 12:00 UTC on 2026-12-15:** every forward decision can get a timely
+  run.
+- **Launch later:** the first production run records every 4h decision since the start,
+  with its true recording delay. Their orders are rejected (`no_run_within_delay`), and
+  no paper order is backdated. Those decisions count as untimely in the coverage
+  figures, and the protocol's extension rule for too few trades applies.
 
 **Stop or pause.** Set `FORWARD_EXPERIMENT_ENABLED` to anything but `true` (takes effect
 immediately), or disable the workflow in the Actions tab. Resuming continues the same
 ledger.
 
 **60-day inactivity rule.** GitHub disables scheduled workflows in public repositories
-after 60 days without repository activity, and 12 weeks is longer than that. Check the
-Actions tab around week 7. If the workflow was disabled, re-enable it, or make any
-commit to `main`. A disabled workflow cannot alert, so this check is manual.
+after 60 days without repository activity. Twelve weeks (84 days) is longer than that.
+GitHub's documentation does not define "activity", and it is not documented that the
+workflow's own bot commits to `forward-ledger` count. Treat them as **not** counting.
+Procedure:
+
+1. **Make a commit to `main` yourself** on about day 30 (2027-01-14) and day 60
+   (2027-02-13), and every 30 days if the experiment is extended. Any small change will
+   do, for example a line in a `main`-only notes file; never edit the workflow file.
+   This resets the 60-day timer with margin.
+2. **The heartbeat** alerts within about 5 h if the workflow is disabled anyway.
+3. **Weekly check** (Monday): there are 42 runs in `ops.jsonl` for the week, the weekly
+   reports were updated, and the alert issue was reviewed.
+4. **If the workflow was disabled:** select Enable workflow in the Actions tab. Missed
+   slots are then recorded as missed, never backfilled.
 
 ## 10. Testing the infrastructure
 
