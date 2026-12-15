@@ -615,6 +615,19 @@ def _outputs(row: dict[str, Any]) -> None:
         )
 
 
+def _inject_after_step(scenario: str) -> None:
+    """Test-only ledger faults applied after a successful step (mode test only)."""
+    if scenario == "corrupt":  # truncated write
+        with (LEDGER / "runs.jsonl").open("a") as fh:
+            fh.write('{"truncated": ')
+    elif scenario == "tmpleft":  # runner killed inside write_json_atomic
+        (LEDGER / "paper_state.json.tmp").write_text('{"cash": ')
+    elif scenario == "rewrite":  # alter an already committed record
+        lines = (LEDGER / "runs.jsonl").read_text().splitlines(keepends=True)
+        lines[0] = lines[0].replace('"status":"ok"', '"status":"edited"', 1)
+        (LEDGER / "runs.jsonl").write_text("".join(lines))
+
+
 def run(args: argparse.Namespace) -> int:
     started = now_ms()
     mode = args.mode
@@ -632,15 +645,8 @@ def run(args: argparse.Namespace) -> int:
         attempts.append(_probe(scenario))
     if tampered:
         git("checkout", "HEAD", "--", tampered)  # undo the injected source edit
-    if scenario == "corrupt" and status == "ok":
-        with (LEDGER / "runs.jsonl").open("a") as fh:
-            fh.write('{"truncated": ')
-    if scenario == "tmpleft" and status == "ok":  # runner killed inside write_json_atomic
-        (LEDGER / "paper_state.json.tmp").write_text('{"cash": ')
-    if scenario == "rewrite" and status == "ok":  # alter an already committed record
-        lines = (LEDGER / "runs.jsonl").read_text().splitlines(keepends=True)
-        lines[0] = lines[0].replace('"status":"ok"', '"status":"edited"', 1)
-        (LEDGER / "runs.jsonl").write_text("".join(lines))
+    if status == "ok":
+        _inject_after_step(scenario)
     row["attempts"] = attempts
     _timing(row, attempts, int(pre.get("window_minutes", 60)))
     probs = ledger_problems(base, working_ledger())
