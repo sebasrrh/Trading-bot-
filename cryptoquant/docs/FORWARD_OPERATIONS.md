@@ -269,7 +269,7 @@ mode the step is skipped by design. The test alert issues #1-#3 were closed.
 
 ## 9. Launch (only after the owner's explicit approval)
 
-1. **Protect the ledger branch (required).** In Settings > Rules > Rulesets, choose
+1. **Protect the ledger branch (required; DONE, verified 2026-12-15, ruleset id 29556394).** In Settings > Rules > Rulesets, choose
    New ruleset > New branch ruleset:
    - Name: `forward-ledger`; Enforcement status: Active.
    - Target branches: Add target > Include by pattern > `forward-ledger`.
@@ -277,7 +277,7 @@ mode the step is skipped by design. The test alert issues #1-#3 were closed.
      other rule unchecked, especially "Require a pull request" and "Restrict updates",
      because the workflow pushes directly.
    - Leave the bypass list empty.
-2. **Heartbeat (strongly recommended).** Create a check at a heartbeat service, for
+2. **Heartbeat (strongly recommended; secret DONE, check settings UNVERIFIED, see §11).** Create a check at a heartbeat service, for
    example healthchecks.io, with period 4 h and grace 1 h, and set it to notify you by
    email. Store its ping URL as the repository **secret** `FORWARD_HEARTBEAT_URL` in
    Settings > Secrets and variables > Actions > Secrets. It is a monitoring URL, not a
@@ -353,3 +353,164 @@ injections, ignored in production mode:
 | `tmpleft` | a partial `paper_state.json.tmp` is left, as when a runner is killed inside an atomic write | Rejected as an unexpected file, run discarded, temp file removed |
 | `pushfail` | every push fails while the remote stays readable | 4 tries, then `push failed`; exit 1, `/fail` heartbeat in production, artifact kept, next run recovers |
 | `report` | forces the weekly reports | Both reports regenerated and committed |
+
+## 11. Final pre-launch validation (2026-12-15, no production run)
+
+### Commits inspected
+
+| | Commit |
+|---|---|
+| Frozen strategy | `b5e4af58912319d3db6790ab47ac454f7a371561` (fingerprint `0d54faed…5fe9`) |
+| `forward-ledger` before this validation | `3fb24eb` |
+| `main` | `8f1565b`. It has no `forward-step.yml` and was not modified. |
+| Validated infrastructure | the commit that adds this section. `forward-ledger` is fast-forwarded to it. |
+
+### Test mode and production mode
+
+| | Test mode | Production mode |
+|---|---|---|
+| Trigger | push changing `ops/TEST_SCENARIO` on `forward-ledger-test` | `schedule` or `workflow_dispatch`; needs the file on `main` and `FORWARD_EXPERIMENT_ENABLED == true` |
+| Ledger branch | `forward-ledger-test`, which must contain the `TEST_LEDGER` marker | `forward-ledger`, which must not contain it |
+| Concurrency group | `forward-test` | `forward-production` |
+| Fault scenarios | honoured | ignored; the scenario is forced to `none` |
+| Heartbeat | **never pings**; reports only whether the secret is set | success ping, or `/fail` |
+| Alert issue title | `[TEST] Forward experiment alert` | `Forward experiment alert` |
+| Evidence status | infrastructure only, never forward evidence | the only authoritative forward record |
+
+### Results
+
+**A. Branch protection: PASS.** Ruleset `forward-ledger`, id 29556394, read through the
+REST API:
+
+- enforcement `active`;
+- target `branch`, include `refs/heads/forward-ledger`, no excludes;
+- rules `deletion` (Restrict deletions) and `non_fast_forward` (Block force pushes);
+- bypass list empty; `current_user_can_bypass: never`.
+
+A fast-forward push to `forward-ledger` succeeded after the ruleset was created, so normal
+ledger pushes are not blocked. By design, no deletion or force push was attempted to test
+the rules.
+
+**B. Workflow integrity: PASS** after the fixes listed under "Bugs found".
+
+- **Step order:** the heartbeat step comes after the combined step, push, verify and
+  persist step, and runs `if: always()`.
+- **Success ping:** needs `steps.run.outcome == success` and `status == ok`. The driver
+  exits 0 only when the step is ok and the commit was pushed.
+- **`/fail` cases:** retries exhausted, refusal, discarded ledger, push failure, an
+  earlier step failing, cancellation and timeout. All are covered by offline tests.
+  Runner evidence: run 49474009638 showed that `always()` and `cancelled()` steps run
+  after a mid-step cancellation.
+- **Lost runner:** if the runner is lost outright, no step runs and no ping is sent. The
+  heartbeat then alerts on silence.
+- **Missing secret:** warning annotation plus summary line; the job does not fail.
+- **Non-https secret:** error annotation and no ping.
+- **Test mode:** never pings. Evidence: runs 49590472318, 49599986311 and 49600558996
+  each logged "test mode sends no ping".
+- **Secrets:**
+  - The secret is in the environment of the heartbeat step only; an offline test
+    enforces this.
+  - The run step, the ledger, the artifacts and the summaries never receive it.
+  - Logs show it as `***`.
+  - A scan of the test-branch ledger, its reports and three runner logs found no
+    heartbeat host or URL.
+- **Concurrency:** production runs are serialised, with `cancel-in-progress: false`.
+  Runner evidence: runs 49473357420 and 49473362740.
+- **Concurrent writers:** without the concurrency group, two drivers run at once in the
+  local rehearsal produced one push and one "remote branch moved; not forcing", with no
+  corruption.
+
+**C. Ledger integrity and recovery: PASS** after the fix listed under "Bugs found".
+
+- **Atomic writes:** `paper_state.json` and `report.json` are written to a temp file and
+  renamed. Record files are append-only and verified byte-prefix against the committed
+  version. The remote ledger changes only through a single fast-forward commit push.
+- **Duplicate slots:** a second step on the same state appended no candles, decisions or
+  fills (rehearsal `duplicate`). Decisions and fills are checked for unique, increasing
+  keys.
+- **Stale or partial data:**
+  - Truncated lines (`corrupt`), edited history (`rewrite`) and leftover temp files
+    (`tmpleft`) are each discarded, and the committed ledger is restored.
+  - Bars that close before the run are recorded with their true delay. An order outside
+    the 60-minute window is rejected, never backdated.
+- **Push failure** (`pushfail`, and `conflict` with a moved remote): nothing is forced;
+  the run exits 1, the ledger is kept as an artifact, and an alert is raised. In
+  production the heartbeat would send `/fail`. The next run starts from the last pushed
+  state.
+- **Cancellation:** nothing is pushed. The next run recovers (runner runs 49474009638
+  and 49474300186).
+- **Git history:**
+  - 15 ledger commits in the isolated rehearsal: 0 append-only or structural violations.
+  - 19 bot ledger commits on the GitHub test branch: 0 violations.
+  - The final `verify` reports ok.
+- **No silent loss:** every run that reaches the push appends an `ops.jsonl` row.
+  - A run that cannot push raises an alert and keeps an artifact.
+  - A dropped schedule shows up as `missed_slots_since_last_run` plus an alert, and as
+    heartbeat silence.
+
+**D. Automated tests: PASS.**
+
+- **Offline suite:** 297 passed, plus 2 `network` tests passed against public Binance
+  market data, which is read only.
+- **Workflow and driver tests:** `tests/test_forward_ci.py`, 33 tests: append-only rules,
+  unexpected files, git-backed rewrite and restore, slot coverage, weekly catch-up and
+  14 heartbeat cases.
+- **Isolated rehearsal:** a local bare repository, no GitHub push, 17 driver runs:
+
+| Scenario | Exit | Outcome |
+|---|---|---|
+| normal | 0 | ok |
+| duplicate | 0 | ok, nothing duplicated |
+| interrupt | 0 | ok after retry |
+| corrupt | 1 | discarded |
+| rewrite | 1 | discarded |
+| tmpleft | 1 | discarded, temp file removed |
+| fingerprint | 3 | refused |
+| tamper | 3 | refused |
+| netflaky | 0 | ok |
+| netfail | 1 | failed, recorded |
+| recovery | 0 | ok |
+| pushfail | 1 | not pushed: "push failed" |
+| conflict | 1 | not pushed: "remote branch moved; not forcing" |
+| production mode on the test branch | 3 | refused |
+| concurrent pair | 0 / 1 | one ok, one not forced |
+| recovery | 0 | ok |
+
+- **GitHub runners, test mode:** `tmpleft` (49599986311) was discarded with an 89 KB
+  artifact; `pushfail` (49600558996) was not pushed and kept an 89 KB artifact. Both
+  raised alerts; the test issues are closed.
+
+**E. Healthchecks.io: UNVERIFIED.**
+
+- Confirmed: the secret exists, is non-empty and is https (runner evidence).
+- Not confirmed: the check's period (4 h), grace (1 h) and email integration. They cannot
+  be read from this environment: there is no Healthchecks API key, and the host is not
+  allowed. No real ping was ever sent.
+- The owner should confirm them in the Healthchecks dashboard.
+- Suggested alternative: a **cron** schedule `5 0,4,8,12,16,20 * * *`, time zone UTC,
+  grace 60 min. This matches the experiment's execution window exactly, avoiding the
+  near-false alarm a 4 h period gives when one run is on time and the next is about
+  57 min late (an interval of about 4 h 57 min, against a 5 h limit).
+
+### Bugs found and fixed during validation (operations code only, fingerprint unchanged)
+
+1. **The heartbeat could report success for a run whose push failed.** The step's
+   `status=ok` output is written before the push result is known. Fixed: the ping also
+   requires the step's outcome to be success.
+2. **A leftover `*.tmp` from an interrupted atomic write would have been committed** to
+   the authoritative ledger: the verifier ignored unknown files, and `git add
+   forward_ledger/` included them. Fixed: only `.jsonl`, `.csv` and `.json` record files
+   and the test marker are accepted. Any other file or subdirectory discards the run and
+   restores the committed ledger.
+3. **The missing-secret case was not visible.** Fixed: it now raises a warning
+   annotation and adds a summary line.
+
+### Remaining launch prerequisites (owner only)
+
+See §9 steps 3-8. Steps 1-2 are done; the Healthchecks settings need confirmation.
+
+**Timing note.** It is now past 12:00 UTC on 2026-12-15, so the order windows of the
+first forward decisions have already closed. The start date stays 2026-12-15 08:00 UTC.
+The first production run will record those decisions late, with no paper orders, and the
+protocol's extension rule covers the lost decisions.
+
