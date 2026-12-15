@@ -551,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
     ov.add_argument("--warmup", type=float, default=5.0)
     lr = sub.add_parser("liquidity-report", help="rejection rates and examples from stored checks")
     lr.add_argument("--since", required=True)
-    lr.add_argument("--purpose", nargs="+", default=["probe", "decision", "manual"])
+    lr.add_argument("--purpose", nargs="+", default=["probe", "event", "decision", "manual"])
     return parser
 
 

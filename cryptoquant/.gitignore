@@ -1,5 +1,5 @@
 # Runtime data: database, logs, model artifacts, kill switch
-data/
+/data/
 # Secrets
 .env
 # Python

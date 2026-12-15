@@ -168,3 +168,9 @@ def test_collector_syncs_book_and_probes(cfg: AppConfig) -> None:
     assert col.book.state is BookState.SYNCING
     assert col.current_view() is None
     assert col.stats.reconnect_repairs == 1
+    with session_scope(factory) as s:  # type: ignore[arg-type]
+        ev = s.execute(
+            select(LiquidityCheckRow).where(LiquidityCheckRow.purpose == "event")
+        ).scalar_one()
+        assert not ev.ok and "book_not_synced" in ev.reasons
+        assert ev.checks["event"] == "reconnect #2"

@@ -230,7 +230,7 @@ class LiquidityCheckRow(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     ts_ms: Mapped[int] = mapped_column(BigInteger)
     symbol: Mapped[str] = mapped_column(String(32))
-    purpose: Mapped[str] = mapped_column(String(16))  # probe | decision | manual
+    purpose: Mapped[str] = mapped_column(String(16))  # probe | event | decision | manual
     quote_notional: Mapped[float] = mapped_column(Float)
     ok: Mapped[bool] = mapped_column(Boolean)
     reasons: Mapped[list[Any]] = mapped_column(JSON)
