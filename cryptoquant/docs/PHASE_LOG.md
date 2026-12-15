@@ -361,3 +361,19 @@ except the episode count. Neither advances to live-data paper trading as a candi
 
 **Execution window.** It holds for a schedule lag of up to about 57 minutes. The real lag cannot be measured before launch, and it is recorded in every run.
 
+### Phase 6 operations: final pre-launch validation (2026-12-15, no production run)
+
+**Ruleset 29556394** on `forward-ledger` is verified active: Restrict deletions, Block force pushes, no bypass.
+
+**Bugs found and fixed** (operations code only; the fingerprint is unchanged):
+* The heartbeat success ping did not require a successful push.
+* A leftover atomic-write `*.tmp` file could have been committed to the ledger.
+* A missing heartbeat secret was not visible.
+
+**Tests:**
+* 298 offline tests plus 2 network tests pass.
+* A 17-run isolated rehearsal, plus `tmpleft` and `pushfail` on runners in test mode, all behaved as designed.
+* 0 append-only violations.
+
+**Healthchecks.io:** the check's settings are UNVERIFIED (no API access). Details are in `docs/FORWARD_OPERATIONS.md` §11.
+

@@ -362,3 +362,11 @@ def test_leftover_temp_file_is_removed_by_restore(
     assert ci.ledger_problems(snap, ci.working_ledger())
     ci.restore_ledger()
     assert ci.working_ledger() == base()
+
+
+def test_heartbeat_secret_is_scoped_to_the_heartbeat_step_only() -> None:
+    """The secret must never reach the run step (driver, frozen step, ledger, artifacts)."""
+    text = WORKFLOW.read_text()
+    assert text.count("secrets.") == 1
+    assert text.count("secrets.FORWARD_HEARTBEAT_URL") == 1
+    assert "secrets." in str(_heartbeat_step()["env"])

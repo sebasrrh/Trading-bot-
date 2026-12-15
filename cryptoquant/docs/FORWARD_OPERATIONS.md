@@ -450,9 +450,9 @@ the rules.
 
 **D. Automated tests: PASS.**
 
-- **Offline suite:** 297 passed, plus 2 `network` tests passed against public Binance
+- **Offline suite:** 298 passed, plus 2 `network` tests passed against public Binance
   market data, which is read only.
-- **Workflow and driver tests:** `tests/test_forward_ci.py`, 33 tests: append-only rules,
+- **Workflow and driver tests:** `tests/test_forward_ci.py`, 34 tests: append-only rules,
   unexpected files, git-backed rewrite and restore, slot coverage, weekly catch-up and
   14 heartbeat cases.
 - **Isolated rehearsal:** a local bare repository, no GitHub push, 17 driver runs:
