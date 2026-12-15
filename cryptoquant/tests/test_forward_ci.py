@@ -183,3 +183,17 @@ def test_missed_slots_since_previous_run_are_counted(
     assert row["missed_slots_since_last_run"] == 2  # slots s0+1 and s0+2 had no run
     row = ci._base_row(args, s0 + H4 + 60_000, "none")
     assert row["missed_slots_since_last_run"] == 0
+
+
+def test_weekly_report_is_due_on_monday_and_catches_up_after_a_drop() -> None:
+    monday0 = 1797811200000  # 2026-12-21 00:00 UTC (a Monday)
+    assert ci.iso(monday0) == "2026-12-21T00:00:00Z"
+    tue = monday0 + 6 * H4
+    assert ci._weekly_due("schedule", monday0, "production", [])
+    assert not ci._weekly_due("push", monday0, "production", [])
+    done = [{"mode": "production", "weekly_report": True, "slot_close_ms": monday0 - 7 * 6 * H4}]
+    assert not ci._weekly_due("schedule", monday0 - 6 * H4, "production", done)  # Sunday 20:00
+    # The Monday run was dropped: Tuesday's run catches up (last report > 7 days ago).
+    assert ci._weekly_due("schedule", tue, "production", done)
+    # First run after launch produces a report.
+    assert ci._weekly_due("schedule", tue, "production", [])

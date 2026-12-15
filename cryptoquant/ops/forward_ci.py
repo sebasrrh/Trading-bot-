@@ -430,9 +430,24 @@ def slot_close(ms: int) -> int:
 
 
 # --------------------------------------------------------------------------- run
-def _weekly_due(event: str | None, slot: int) -> bool:
+WEEK_MS = 7 * 86_400_000
+
+
+def _weekly_due(event: str | None, slot: int, mode: str, ops: list[dict[str, Any]]) -> bool:
+    """Weekly report on the Monday 00:00 UTC slot. If that run was dropped or failed, the
+    next scheduled run catches up: due whenever no report was produced in the last
+    7 days (also true for the first run after launch)."""
+    if event != "schedule":
+        return False
     d = datetime.fromtimestamp(slot / 1000, UTC)
-    return event == "schedule" and d.weekday() == 0 and d.hour == 0
+    if d.weekday() == 0 and d.hour == 0:
+        return True
+    done = [
+        int(o["slot_close_ms"])
+        for o in ops
+        if o.get("mode") == mode and o.get("weekly_report") and not o.get("report_errors")
+    ]
+    return not done or slot - max(done) >= WEEK_MS
 
 
 def write_reports(ledger_ok: bool) -> list[str]:
@@ -616,7 +631,11 @@ def run(args: argparse.Namespace) -> int:
     row["rows_appended"] = {
         k: v - count_rows(base).get(k, 0) for k, v in count_rows(working_ledger()).items()
     }
-    row["weekly_report"] = bool(args.report) or _weekly_due(row.get("event"), row["slot_close_ms"])
+    row["weekly_report"] = (
+        bool(args.report)
+        or scenario == "report"
+        or _weekly_due(row.get("event"), row["slot_close_ms"], mode, _jsonl(LEDGER, "ops.jsonl"))
+    )
     if row["weekly_report"]:
         row["report_errors"] = write_reports(status != "discarded_invalid")
     row.update(

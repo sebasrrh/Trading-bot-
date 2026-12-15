@@ -56,13 +56,13 @@ jobs:
         working-directory: cryptoquant
     steps:
       - name: Check out the ledger branch (frozen code + ledger)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ env.LEDGER_BRANCH }}
           fetch-depth: 0
 
       - name: Set up Python 3.13
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.13"
           cache: pip
@@ -86,9 +86,24 @@ jobs:
             --expected-fingerprint "$FROZEN_FINGERPRINT" --expected-commit "$FROZEN_COMMIT" \
             --scenario "$scenario" ${{ inputs.report && '--report' || '' }}
 
+      - name: Heartbeat (external dead-man's switch, optional)
+        # Each successful run pings FORWARD_HEARTBEAT_URL (repository secret, e.g. a
+        # healthchecks.io check with a 4h period and 1h grace). If pings stop for any
+        # reason - workflow disabled (60-day inactivity rule), schedule dropped, Actions
+        # outage, switch variable unset - the external service alerts. Skipped when the
+        # secret is not set. The URL carries no data.
+        if: always() && env.MODE == 'production'
+        env:
+          HEARTBEAT_URL: ${{ secrets.FORWARD_HEARTBEAT_URL }}
+          RUN_STATUS: ${{ steps.run.outputs.status }}
+        run: |
+          if [ -z "$HEARTBEAT_URL" ]; then echo "no heartbeat configured"; exit 0; fi
+          if [ "$RUN_STATUS" = ok ]; then url="$HEARTBEAT_URL"; else url="$HEARTBEAT_URL/fail"; fi
+          curl -fsS -m 10 --retry 3 -o /dev/null "$url" || echo "::warning::heartbeat ping failed"
+
       - name: Keep the unpushed ledger for manual recovery
         if: failure() || cancelled()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: forward-ledger-run-${{ github.run_id }}-${{ github.run_attempt }}
           path: cryptoquant/forward_ledger
