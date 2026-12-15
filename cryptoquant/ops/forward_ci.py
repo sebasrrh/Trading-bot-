@@ -105,9 +105,25 @@ def committed_ledger(ref: str = "HEAD") -> dict[str, bytes]:
 
 
 def working_ledger(root: Path = LEDGER) -> dict[str, bytes]:
+    """Every entry of the ledger directory. A subdirectory appears as ``name/`` (empty
+    content) so that the verifier can reject it: ``git add`` would commit it unchecked."""
     if not root.exists():
         return {}
-    return {p.name: p.read_bytes() for p in sorted(root.iterdir()) if p.is_file()}
+    return {
+        (p.name if p.is_file() else f"{p.name}/"): (p.read_bytes() if p.is_file() else b"")
+        for p in sorted(root.iterdir())
+    }
+
+
+RECORD_SUFFIXES = (".jsonl", ".csv", ".json")
+
+
+def _expected_name(name: str) -> bool:
+    """Only record files and the test marker may be committed. Anything else, notably
+    the ``<file>.tmp`` left by an interrupted atomic write, is rejected."""
+    return name == TEST_MARKER or (
+        "/" not in name and not name.startswith(".") and name.endswith(RECORD_SUFFIXES)
+    )
 
 
 def _jsonl_problems(name: str, data: bytes) -> list[str]:
@@ -171,7 +187,9 @@ def ledger_problems(base: dict[str, bytes], current: dict[str, bytes]) -> list[s
         elif name not in REWRITABLE and name not in IMMUTABLE and not new.startswith(old):
             probs.append(f"{name}: existing records modified (not an append)")
     for name, data in current.items():
-        if name.endswith(".jsonl"):
+        if not _expected_name(name):
+            probs.append(f"{name}: unexpected file in the ledger (e.g. a leftover temp file)")
+        elif name.endswith(".jsonl"):
             probs += _jsonl_problems(name, data)
         elif name.endswith(".csv"):
             probs += _csv_problems(name, data)
@@ -597,6 +615,19 @@ def _outputs(row: dict[str, Any]) -> None:
         )
 
 
+def _inject_after_step(scenario: str) -> None:
+    """Test-only ledger faults applied after a successful step (mode test only)."""
+    if scenario == "corrupt":  # truncated write
+        with (LEDGER / "runs.jsonl").open("a") as fh:
+            fh.write('{"truncated": ')
+    elif scenario == "tmpleft":  # runner killed inside write_json_atomic
+        (LEDGER / "paper_state.json.tmp").write_text('{"cash": ')
+    elif scenario == "rewrite":  # alter an already committed record
+        lines = (LEDGER / "runs.jsonl").read_text().splitlines(keepends=True)
+        lines[0] = lines[0].replace('"status":"ok"', '"status":"edited"', 1)
+        (LEDGER / "runs.jsonl").write_text("".join(lines))
+
+
 def run(args: argparse.Namespace) -> int:
     started = now_ms()
     mode = args.mode
@@ -614,13 +645,8 @@ def run(args: argparse.Namespace) -> int:
         attempts.append(_probe(scenario))
     if tampered:
         git("checkout", "HEAD", "--", tampered)  # undo the injected source edit
-    if scenario == "corrupt" and status == "ok":
-        with (LEDGER / "runs.jsonl").open("a") as fh:
-            fh.write('{"truncated": ')
-    if scenario == "rewrite" and status == "ok":  # alter an already committed record
-        lines = (LEDGER / "runs.jsonl").read_text().splitlines(keepends=True)
-        lines[0] = lines[0].replace('"status":"ok"', '"status":"edited"', 1)
-        (LEDGER / "runs.jsonl").write_text("".join(lines))
+    if status == "ok":
+        _inject_after_step(scenario)
     row["attempts"] = attempts
     _timing(row, attempts, int(pre.get("window_minutes", 60)))
     probs = ledger_problems(base, working_ledger())
@@ -650,6 +676,8 @@ def run(args: argparse.Namespace) -> int:
         restore_ledger()
         print(f"::error::ledger invalid after run: {final}", file=sys.stderr)
         return 1
+    if scenario == "pushfail":  # every push fails while fetch still works
+        git("remote", "set-url", "--push", "origin", "file:///nonexistent/forward-remote.git")
     push = commit_and_push(
         args.branch,
         f"forward[{mode}]: {row['slot_close']} slot, {status} "
