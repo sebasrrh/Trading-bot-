@@ -16,6 +16,7 @@ Synchronous REST and DB work runs in worker threads so the stream is never block
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -44,8 +45,8 @@ from cryptoquant.db.repository import (
     set_state,
     write_candles,
     write_flow_bars,
-    write_market_metadata,
     write_liquidity_check,
+    write_market_metadata,
     write_orderbook_snapshot,
 )
 from cryptoquant.db.session import session_scope
@@ -116,8 +117,11 @@ class LiveCollector:
         self._stop = asyncio.Event()
         self.stream = MarketStream(
             build_stream_url(
-                cfg.data.ws_base_url, client.symbol_id, cfg.market.timeframes,
-                cfg.data.stream_depth_levels, diff_depth=cfg.data.depth_stream == "diff",
+                cfg.data.ws_base_url,
+                client.symbol_id,
+                cfg.market.timeframes,
+                cfg.data.stream_depth_levels,
+                diff_depth=cfg.data.depth_stream == "diff",
             ),
             exchange=cfg.market.exchange,
             symbol=cfg.market.symbol,
@@ -137,18 +141,27 @@ class LiveCollector:
         for tf in self.cfg.market.timeframes:
             start = now - (self.cfg.data.min_history_bars + 5) * tf.ms
             rep = self._history.backfill(tf, start, use_archive=False)
-            log.info("startup backfill", extra={"timeframe": tf.value,
-                                                "inserted": rep.candles_inserted,
-                                                "gaps": len(rep.gaps_after)})
+            log.info(
+                "startup backfill",
+                extra={
+                    "timeframe": tf.value,
+                    "inserted": rep.candles_inserted,
+                    "gaps": len(rep.gaps_after),
+                },
+            )
 
     def refresh_metadata(self) -> None:
         meta = self._client.fetch_market_metadata()
         with session_scope(self._factory) as s:
             write_market_metadata(
-                s, meta, exchange=self.cfg.market.exchange, symbol=self.cfg.market.symbol,
+                s,
+                meta,
+                exchange=self.cfg.market.exchange,
+                symbol=self.cfg.market.symbol,
                 # Fees are account-specific and need an authenticated call; we record the
                 # configured values, labelled as such in docs, never as fetched facts.
-                maker_fee_bps=None, taker_fee_bps=None,
+                maker_fee_bps=None,
+                taker_fee_bps=None,
             )
         if not meta.is_trading:
             log.critical("symbol not trading", extra={"status": meta.status})
@@ -159,8 +172,17 @@ class LiveCollector:
         mid, bt = self._client.fetch_fx_mid()
         self.fx_rate = mid
         with session_scope(self._factory) as s:
-            set_state(s, "fx_rate", {"pair": self.cfg.account.fx_symbol, "mid": mid,
-                                     "bid": bt.bid, "ask": bt.ask, "ts_ms": bt.local_ts_ms})
+            set_state(
+                s,
+                "fx_rate",
+                {
+                    "pair": self.cfg.account.fx_symbol,
+                    "mid": mid,
+                    "bid": bt.bid,
+                    "ask": bt.ask,
+                    "ts_ms": bt.local_ts_ms,
+                },
+            )
 
     def sync_clock(self) -> None:
         cs = self._client.clock_sync()
@@ -263,13 +285,18 @@ class LiveCollector:
     def _record_book_event(self, issue: str, details: dict[str, Any]) -> None:
         with session_scope(self._factory) as s:
             record_data_quality_event(
-                s, issue, source="local_book", symbol=self.cfg.market.symbol,
-                details={**details, "gaps_detected": self.book.gaps_detected,
-                         "corruptions": self.book.corruptions_detected},
+                s,
+                issue,
+                source="local_book",
+                symbol=self.cfg.market.symbol,
+                details={
+                    **details,
+                    "gaps_detected": self.book.gaps_detected,
+                    "corruptions": self.book.corruptions_detected,
+                },
             )
 
-    def check_liquidity(self, quote_notional: float, now_ms: int | None = None
-                        ) -> LiquidityVerdict:
+    def check_liquidity(self, quote_notional: float, now_ms: int | None = None) -> LiquidityVerdict:
         """Run the liquidity gate on the current observed book (fails closed)."""
         now = utc_now_ms() if now_ms is None else now_ms
         try:
@@ -299,15 +326,25 @@ class LiveCollector:
         view = self.current_view()
         with session_scope(self._factory) as s:
             for v in verdicts:
-                write_liquidity_check(s, v, symbol=self.cfg.market.symbol, purpose=purpose,
-                                      book_update_id=view.update_id if view else None)
+                write_liquidity_check(
+                    s,
+                    v,
+                    symbol=self.cfg.market.symbol,
+                    purpose=purpose,
+                    book_update_id=view.update_id if view else None,
+                )
         self.stats.probes += len(verdicts)
         self.stats.probe_rejections += sum(not v.ok for v in verdicts)
 
     def _write_flow(self, bars: list[Any]) -> int:
         with session_scope(self._factory) as s:
-            return write_flow_bars(s, bars, exchange=self.cfg.market.exchange,
-                                   symbol=self.cfg.market.symbol, interval="1m")
+            return write_flow_bars(
+                s,
+                bars,
+                exchange=self.cfg.market.exchange,
+                symbol=self.cfg.market.symbol,
+                interval="1m",
+            )
 
     async def _on_closed_candle(self, ev: ClosedCandleEvent) -> None:
         c = ev.candle
@@ -322,9 +359,10 @@ class LiveCollector:
         prev = self._last_stored_open.get(tf)
         self._last_stored_open[tf] = c.open_time_ms
         if prev is not None and c.open_time_ms - prev > tf.ms:
-            log.warning("candle gap in stream, repairing",
-                        extra={"timeframe": tf.value, "missing_bars": (c.open_time_ms - prev)
-                               // tf.ms - 1})
+            log.warning(
+                "candle gap in stream, repairing",
+                extra={"timeframe": tf.value, "missing_bars": (c.open_time_ms - prev) // tf.ms - 1},
+            )
             await asyncio.to_thread(self._history.reconcile_gaps, tf, prev, c.open_time_ms)
 
     # ------------------------------------------------------------ periodic jobs
@@ -346,12 +384,16 @@ class LiveCollector:
         observed, labelled ``rest_snapshot``) when the local book is unavailable."""
         lc = self.cfg.liquidity
         view = self.current_view()
-        if view is not None and min(view.bid_coverage_bps, view.ask_coverage_bps) < (
-            lc.min_coverage_bps
-        ) and self._diff_depth:
+        if (
+            view is not None
+            and min(view.bid_coverage_bps, view.ask_coverage_bps) < (lc.min_coverage_bps)
+            and self._diff_depth
+        ):
             # Price drifted toward the edge of the snapshot range: refresh the book.
-            log.info("local book coverage low: resync",
-                     extra={"coverage_bps": [view.bid_coverage_bps, view.ask_coverage_bps]})
+            log.info(
+                "local book coverage low: resync",
+                extra={"coverage_bps": [view.bid_coverage_bps, view.ask_coverage_bps]},
+            )
             self.book.reset()
         max_age = lc.max_book_age_ms
         if view is None or utc_now_ms() - view.local_ts_ms > max_age:
@@ -376,8 +418,12 @@ class LiveCollector:
         metrics["book_state"] = self.book.state.value if self._diff_depth else None
         with session_scope(self._factory) as s:
             write_orderbook_snapshot(
-                s, view, exchange=self.cfg.market.exchange, band_bps=lc.depth_band_bps,
-                store_levels=lc.store_levels, metrics=metrics,
+                s,
+                view,
+                exchange=self.cfg.market.exchange,
+                band_bps=lc.depth_band_bps,
+                store_levels=lc.store_levels,
+                metrics=metrics,
             )
         self.stats.snapshots_stored += 1
 
@@ -385,14 +431,20 @@ class LiveCollector:
         now = utc_now_ms()
         cutoff = now - 3 * 60_000  # leave the newest minutes to the stream
         with session_scope(self._factory) as s:
-            rows = s.execute(
-                select(TradeFlowBarRow.bucket_start_ms).where(
-                    TradeFlowBarRow.symbol == self.cfg.market.symbol,
-                    TradeFlowBarRow.complete.is_(False),
-                    TradeFlowBarRow.bucket_start_ms < cutoff,
-                    TradeFlowBarRow.bucket_start_ms > now - 6 * 3600_000,
-                ).order_by(TradeFlowBarRow.bucket_start_ms)
-            ).scalars().all()
+            rows = (
+                s.execute(
+                    select(TradeFlowBarRow.bucket_start_ms)
+                    .where(
+                        TradeFlowBarRow.symbol == self.cfg.market.symbol,
+                        TradeFlowBarRow.complete.is_(False),
+                        TradeFlowBarRow.bucket_start_ms < cutoff,
+                        TradeFlowBarRow.bucket_start_ms > now - 6 * 3600_000,
+                    )
+                    .order_by(TradeFlowBarRow.bucket_start_ms)
+                )
+                .scalars()
+                .all()
+            )
         if rows:
             self._history.repair_flow_rest(rows[0], rows[-1] + 60_000)
 
@@ -400,7 +452,10 @@ class LiveCollector:
         now = utc_now_ms()
         with session_scope(self._factory) as s:
             report = assess(
-                s, self.cfg, now, clock_offset_ms=self.clock_offset_ms,
+                s,
+                self.cfg,
+                now,
+                clock_offset_ms=self.clock_offset_ms,
                 clock_uncertainty_ms=self.clock_uncertainty_ms,
                 orderbook_ts_ms=view.local_ts_ms if (view := self.current_view()) else None,
                 require_orderbook=True,
@@ -411,7 +466,8 @@ class LiveCollector:
                 "stream_connections": self.stream.connections,
                 "invalid_messages": self.stream.invalid_messages,
                 "last_message_age_ms": (now - self.stream.last_message_local_ms)
-                if self.stream.last_message_local_ms else None,
+                if self.stream.last_message_local_ms
+                else None,
                 "quality_ok": report.ok,
                 "rejection_codes": report.rejection_codes,
                 "spread_bps": self.latest_ticker.spread_bps if self.latest_ticker else None,
@@ -431,12 +487,21 @@ class LiveCollector:
         d = self.cfg.data
         tasks = [
             asyncio.create_task(self.stream.run(self._stop), name="stream"),
-            asyncio.create_task(self._every(d.orderbook_snapshot_interval_seconds,
-                                            self.snapshot_orderbook, "orderbook")),
-            asyncio.create_task(self._every(self.cfg.liquidity.probe_interval_seconds,
-                                            self.probe_liquidity, "liquidity_probe")),
-            asyncio.create_task(self._every(d.metadata_refresh_minutes * 60,
-                                            self.refresh_metadata, "metadata")),
+            asyncio.create_task(
+                self._every(
+                    d.orderbook_snapshot_interval_seconds, self.snapshot_orderbook, "orderbook"
+                )
+            ),
+            asyncio.create_task(
+                self._every(
+                    self.cfg.liquidity.probe_interval_seconds,
+                    self.probe_liquidity,
+                    "liquidity_probe",
+                )
+            ),
+            asyncio.create_task(
+                self._every(d.metadata_refresh_minutes * 60, self.refresh_metadata, "metadata")
+            ),
             asyncio.create_task(self._every(d.fx_refresh_minutes * 60, self.refresh_fx, "fx")),
             asyncio.create_task(self._every(300, self.sync_clock, "clock")),
             asyncio.create_task(self._every(300, self.repair_incomplete_flow, "flow_repair")),
@@ -446,10 +511,8 @@ class LiveCollector:
             if duration_seconds is None:
                 await self._stop.wait()
             else:
-                try:
+                with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop.wait(), timeout=duration_seconds)
-                except TimeoutError:
-                    pass
         finally:
             self._stop.set()
             await asyncio.gather(*tasks, return_exceptions=True)

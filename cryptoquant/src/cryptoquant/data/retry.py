@@ -57,7 +57,7 @@ _RETRYABLE: tuple[type[BaseException], ...] = (
 )
 
 
-def call_with_retry(
+def call_with_retry[T](
     fn: Callable[[], T],
     *,
     policy: RetryPolicy,
@@ -88,8 +88,13 @@ def call_with_retry(
                 wait = max(wait, retry_after)
             log.warning(
                 "transient error, backing off",
-                extra={"what": what, "attempt": attempt + 1, "wait_s": round(wait, 2),
-                       "status": status, "error": type(exc).__name__},
+                extra={
+                    "what": what,
+                    "attempt": attempt + 1,
+                    "wait_s": round(wait, 2),
+                    "status": status,
+                    "error": type(exc).__name__,
+                },
             )
             sleep(wait)
     raise RetriesExhaustedError(f"{what}: gave up after {policy.max_retries} retries") from last_exc

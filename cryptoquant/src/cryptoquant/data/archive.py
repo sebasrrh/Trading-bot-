@@ -168,7 +168,10 @@ class BinanceArchive:
                 continue
             try:
                 c = parse_kline_row(
-                    r, exchange=exchange, symbol=symbol, timeframe=f.timeframe,
+                    r,
+                    exchange=exchange,
+                    symbol=symbol,
+                    timeframe=f.timeframe,
                     close_time_tolerance_ms=1,
                 )
             except (DataValidationError, ValueError, IndexError) as exc:

@@ -23,13 +23,17 @@ def flow_vs_kline(
     a window, and the kline's own taker-buy field. Only windows whose 1m flow bars are all
     present and complete are compared.
     """
-    flows = session.execute(
-        select(TradeFlowBarRow).where(
-            TradeFlowBarRow.symbol == symbol,
-            TradeFlowBarRow.interval == "1m",
-            TradeFlowBarRow.bucket_start_ms.between(start_ms, end_ms + tf.ms),
+    flows = (
+        session.execute(
+            select(TradeFlowBarRow).where(
+                TradeFlowBarRow.symbol == symbol,
+                TradeFlowBarRow.interval == "1m",
+                TradeFlowBarRow.bucket_start_ms.between(start_ms, end_ms + tf.ms),
+            )
         )
-    ).scalars().all()
+        .scalars()
+        .all()
+    )
     by: dict[int, list[TradeFlowBarRow]] = {}
     for f in flows:
         by.setdefault(floor_to_timeframe(f.bucket_start_ms, tf), []).append(f)

@@ -140,7 +140,7 @@ class PublicMarketDataClient:
 
     def clock_sync(self) -> ClockSync:
         t0 = utc_now_ms()
-        resp = self._call("time", lambda: self._ex.publicGetTime())
+        resp = self._call("time", self._ex.publicGetTime)
         t1 = utc_now_ms()
         local = (t0 + t1) // 2
         server = int(resp["serverTime"])
@@ -158,7 +158,10 @@ class PublicMarketDataClient:
         return parse_symbol_info(symbols[0])
 
     def fetch_klines_raw(
-        self, tf: Timeframe, start_ms: int | None = None, end_ms: int | None = None,
+        self,
+        tf: Timeframe,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
         limit: int = KLINES_MAX_LIMIT,
     ) -> list[list[Any]]:
         params: dict[str, Any] = {"symbol": self.symbol_id, "interval": tf.value, "limit": limit}
@@ -181,8 +184,12 @@ class PublicMarketDataClient:
             if not rows:
                 break
             batch = parse_closed_klines(
-                rows, exchange=self.exchange_name, symbol=self.symbol, timeframe=tf,
-                now_ms=now_ms if now_ms is not None else utc_now_ms(), grace_ms=grace,
+                rows,
+                exchange=self.exchange_name,
+                symbol=self.symbol,
+                timeframe=tf,
+                now_ms=now_ms if now_ms is not None else utc_now_ms(),
+                grace_ms=grace,
                 rejects=rejects,
             )
             out.extend(batch)
@@ -206,8 +213,12 @@ class PublicMarketDataClient:
         return int(rows[0][0]) if rows else None
 
     def fetch_agg_trades(
-        self, *, from_id: int | None = None, start_ms: int | None = None,
-        end_ms: int | None = None, limit: int = AGG_TRADES_MAX_LIMIT,
+        self,
+        *,
+        from_id: int | None = None,
+        start_ms: int | None = None,
+        end_ms: int | None = None,
+        limit: int = AGG_TRADES_MAX_LIMIT,
     ) -> list[AggTrade]:
         params: dict[str, Any] = {"symbol": self.symbol_id, "limit": limit}
         if from_id is not None:
@@ -228,9 +239,7 @@ class PublicMarketDataClient:
 
     def fetch_book_ticker(self, symbol_id: str | None = None) -> BookTicker:
         sid = symbol_id or self.symbol_id
-        resp = self._call(
-            "bookTicker", lambda: self._ex.publicGetTickerBookTicker({"symbol": sid})
-        )
+        resp = self._call("bookTicker", lambda: self._ex.publicGetTickerBookTicker({"symbol": sid}))
         return parse_book_ticker(resp, symbol=sid, local_ts_ms=utc_now_ms())
 
     def fetch_fx_mid(self) -> tuple[float, BookTicker]:

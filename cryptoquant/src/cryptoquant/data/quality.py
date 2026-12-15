@@ -92,9 +92,7 @@ def assess(
         confirmed = {(int(a), int(b)) for a, b in confirmed_raw}
         unexplained = [g for g in inner if (g.start_ms, g.end_ms) not in confirmed]
         confirmed_in = [g for g in inner if (g.start_ms, g.end_ms) in confirmed]
-        complete = (
-            not unexplained and _bars_in(confirmed_in) <= max_confirmed_gap_fraction * need
-        )
+        complete = not unexplained and _bars_in(confirmed_in) <= max_confirmed_gap_fraction * need
 
         if last is None or not fresh:
             codes.add(RejectionCode.DATA_STALE)
@@ -128,16 +126,16 @@ def assess(
             )
         )
 
-    if clock_offset_ms is not None:
-        # Only flag skew that exceeds the measurement uncertainty (half the round trip).
-        if abs(clock_offset_ms) - clock_uncertainty_ms > cfg.data.max_clock_offset_ms:
-            codes.add(RejectionCode.CLOCK_SKEW)
-            reasons.append(f"clock offset {clock_offset_ms} ms vs exchange")
+    # Only flag skew that exceeds the measurement uncertainty (half the round trip).
+    if (
+        clock_offset_ms is not None
+        and abs(clock_offset_ms) - clock_uncertainty_ms > cfg.data.max_clock_offset_ms
+    ):
+        codes.add(RejectionCode.CLOCK_SKEW)
+        reasons.append(f"clock offset {clock_offset_ms} ms vs exchange")
 
     ob_age = None if orderbook_ts_ms is None else now_ms - orderbook_ts_ms
-    if require_orderbook and (
-        ob_age is None or ob_age > cfg.data.orderbook_max_age_seconds * 1000
-    ):
+    if require_orderbook and (ob_age is None or ob_age > cfg.data.orderbook_max_age_seconds * 1000):
         codes.add(RejectionCode.DATA_STALE)
         reasons.append("order book " + ("missing" if ob_age is None else f"{ob_age} ms old"))
 

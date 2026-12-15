@@ -16,6 +16,7 @@ validation are counted and logged, never passed on.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -210,7 +211,7 @@ class MarketStream:
                     if reason in ("max_age", "server_shutdown"):
                         attempt = 0
                         continue
-            except (OSError, asyncio.TimeoutError, websockets.WebSocketException) as exc:
+            except (TimeoutError, OSError, websockets.WebSocketException) as exc:
                 log.warning("stream error", extra={"error": f"{type(exc).__name__}: {exc}"})
             if stop.is_set():
                 break
@@ -220,10 +221,8 @@ class MarketStream:
             wait = self._policy.backoff(attempt, self._rng) + 0.5
             attempt += 1
             log.info("stream reconnecting", extra={"wait_s": round(wait, 2), "attempt": attempt})
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(stop.wait(), timeout=wait)
-            except TimeoutError:
-                pass
 
     async def _consume(self, ws: Any, stop: asyncio.Event, started: float) -> str:
         while not stop.is_set():

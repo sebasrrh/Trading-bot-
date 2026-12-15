@@ -15,8 +15,8 @@ candles. Quality checks distinguish confirmed gaps from unexplained ones.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 
@@ -151,8 +151,12 @@ class HistoryManager:
             for r in rejected:
                 rep.rejected_rows += 1
                 record_data_quality_event(
-                    s, str(r.get("issue", "invalid_kline")), source=source, symbol=self.symbol,
-                    timeframe=str(r.get("timeframe")), details=r,
+                    s,
+                    str(r.get("issue", "invalid_kline")),
+                    source=source,
+                    symbol=self.symbol,
+                    timeframe=str(r.get("timeframe")),
+                    details=r,
                 )
             res = write_candles(s, candles, source)
         rep.candles_received += res.received
@@ -161,7 +165,11 @@ class HistoryManager:
         rep.revisions += res.revisions
 
     def _store_archive(
-        self, parsed: ArchiveCandles, tf: Timeframe, start_ms: int, end_ms: int,
+        self,
+        parsed: ArchiveCandles,
+        tf: Timeframe,
+        start_ms: int,
+        end_ms: int,
         rep: BackfillReport,
     ) -> None:
         self._store(
@@ -173,13 +181,21 @@ class HistoryManager:
             with session_scope(self._factory) as s:
                 for item in parsed.rejected:
                     record_data_quality_event(
-                        s, "archive_row_rejected", source="archive", symbol=self.symbol,
-                        timeframe=tf.value, details={"file": parsed.filename, **item},
+                        s,
+                        "archive_row_rejected",
+                        source="archive",
+                        symbol=self.symbol,
+                        timeframe=tf.value,
+                        details={"file": parsed.filename, **item},
                     )
                 for item in parsed.anomalies:
                     record_data_quality_event(
-                        s, "kline_close_time_anomaly", source="archive", symbol=self.symbol,
-                        timeframe=tf.value, details={"file": parsed.filename, **item},
+                        s,
+                        "kline_close_time_anomaly",
+                        source="archive",
+                        symbol=self.symbol,
+                        timeframe=tf.value,
+                        details={"file": parsed.filename, **item},
                     )
 
     def listing_start_ms(self, tf: Timeframe) -> int:
@@ -234,10 +250,14 @@ class HistoryManager:
         log.info(
             "backfill done",
             extra={
-                "timeframe": tf.value, "start": ms_to_dt(start_ms).isoformat(),
-                "end": ms_to_dt(end_ms).isoformat(), "inserted": rep.candles_inserted,
-                "archive_files": rep.archive_files, "rest_ranges": rep.rest_ranges,
-                "revisions": rep.revisions, "gaps": len(rep.gaps_after),
+                "timeframe": tf.value,
+                "start": ms_to_dt(start_ms).isoformat(),
+                "end": ms_to_dt(end_ms).isoformat(),
+                "inserted": rep.candles_inserted,
+                "archive_files": rep.archive_files,
+                "rest_ranges": rep.rest_ranges,
+                "revisions": rep.revisions,
+                "gaps": len(rep.gaps_after),
             },
         )
         return rep
@@ -277,7 +297,8 @@ class HistoryManager:
             if m < this_month:
                 candles = self._archive.candles(
                     monthly_klines(self._client.symbol_id, tf, m.year, m.month),
-                    exchange=self.exchange, symbol=self.symbol,
+                    exchange=self.exchange,
+                    symbol=self.symbol,
                 )
             if candles is not None:
                 rep.archive_files += 1
@@ -292,7 +313,8 @@ class HistoryManager:
                 if not complete(d_lo, d_lo + (per_day - 1) * tf.ms):
                     daily = self._archive.candles(
                         daily_klines(self._client.symbol_id, tf, d),
-                        exchange=self.exchange, symbol=self.symbol,
+                        exchange=self.exchange,
+                        symbol=self.symbol,
                     )
                     if daily is None:
                         rep.archive_missing += 1
@@ -324,12 +346,17 @@ class HistoryManager:
                 tf, g.start_ms, g.end_ms, now_ms=self._clock()
             )
             dummy = BackfillReport(tf, g.start_ms, g.end_ms)
-            self._store([c for c in candles if g.start_ms <= c.open_time_ms <= g.end_ms],
-                        "rest_repair", dummy)
+            self._store(
+                [c for c in candles if g.start_ms <= c.open_time_ms <= g.end_ms],
+                "rest_repair",
+                dummy,
+            )
             with session_scope(self._factory) as s:
                 still = find_gaps(
                     candle_open_times(s, self.symbol, tf, g.start_ms, g.end_ms),
-                    g.start_ms, g.end_ms, tf,
+                    g.start_ms,
+                    g.end_ms,
+                    tf,
                 )
             newly_confirmed.extend(still)
             remaining.extend(still)
@@ -344,15 +371,23 @@ class HistoryManager:
                 set_state(s, key, st)
                 for g in newly_confirmed:
                     record_data_quality_event(
-                        s, "exchange_gap", source="rest", symbol=self.symbol,
-                        timeframe=tf.value, details=g.as_dict(),
+                        s,
+                        "exchange_gap",
+                        source="rest",
+                        symbol=self.symbol,
+                        timeframe=tf.value,
+                        details=g.as_dict(),
                     )
         return remaining
 
     # ------------------------------------------------------------ consistency
 
     def check_resample_consistency(
-        self, fine: Timeframe, coarse: Timeframe, start_ms: int, end_ms: int,
+        self,
+        fine: Timeframe,
+        coarse: Timeframe,
+        start_ms: int,
+        end_ms: int,
         rel_tol: float = 1e-9,
     ) -> dict[str, object]:
         """Rebuild ``coarse`` candles from ``fine`` ones and compare with stored ``coarse``.
@@ -383,36 +418,46 @@ class HistoryManager:
             lo = min(p.low for p in parts)  # type: ignore[attr-defined]
             cl = parts[-1].close  # type: ignore[attr-defined]
             v = sum(p.volume for p in parts)  # type: ignore[attr-defined]
-            ok = (
-                (o, h, lo, cl) == (c.open, c.high, c.low, c.close)
-                and abs(v - c.volume) <= rel_tol * max(1.0, c.volume) + 1e-8
-            )
+            ok = (o, h, lo, cl) == (c.open, c.high, c.low, c.close) and abs(
+                v - c.volume
+            ) <= rel_tol * max(1.0, c.volume) + 1e-8
             if not ok:
                 mismatched += 1
                 mismatch_times.append(c.open_time_ms)
                 if len(examples) < 5:
-                    examples.append({
-                        "open_time": ms_to_dt(c.open_time_ms).isoformat(),
-                        "stored": [c.open, c.high, c.low, c.close, c.volume],
-                        "rebuilt": [o, h, lo, cl, v],
-                    })
+                    examples.append(
+                        {
+                            "open_time": ms_to_dt(c.open_time_ms).isoformat(),
+                            "stored": [c.open, c.high, c.low, c.close, c.volume],
+                            "rebuilt": [o, h, lo, cl, v],
+                        }
+                    )
         # Persist (idempotently) so later phases can see which coarse bars disagree with
         # their finer-grained components. Exchange data is never overwritten.
         with session_scope(self._factory) as s:
             set_state(
                 s,
                 f"resample_mismatches:{self.symbol}:{fine.value}:{coarse.value}",
-                {"open_times_ms": mismatch_times, "compared": compared,
-                 "checked_range": [start_ms, end_ms]},
+                {
+                    "open_times_ms": mismatch_times,
+                    "compared": compared,
+                    "checked_range": [start_ms, end_ms],
+                },
             )
         return {
-            "fine": fine.value, "coarse": coarse.value, "compared": compared,
-            "mismatched": mismatched, "skipped_incomplete": skipped, "examples": examples,
+            "fine": fine.value,
+            "coarse": coarse.value,
+            "compared": compared,
+            "mismatched": mismatched,
+            "skipped_incomplete": skipped,
+            "examples": examples,
         }
 
     # ------------------------------------------------------------ trade flow
 
-    def backfill_flow_archive(self, day: date, interval: Timeframe = Timeframe.M1) -> dict[str, int]:
+    def backfill_flow_archive(
+        self, day: date, interval: Timeframe = Timeframe.M1
+    ) -> dict[str, int]:
         """Rebuild one UTC day of flow bars from the verified aggTrades archive."""
         assert self._archive is not None
         trades = self._archive.agg_trades(daily_agg_trades(self._client.symbol_id, day))
@@ -425,17 +470,24 @@ class HistoryManager:
         if bars:
             bars[-1].complete = bars[-1].contiguous
         with session_scope(self._factory) as s:
-            n = write_flow_bars(s, bars, exchange=self.exchange, symbol=self.symbol,
-                                interval=interval.value)
+            n = write_flow_bars(
+                s, bars, exchange=self.exchange, symbol=self.symbol, interval=interval.value
+            )
             if agg.gaps_detected:
                 record_data_quality_event(
-                    s, "aggtrade_id_gap", source="archive", symbol=self.symbol,
+                    s,
+                    "aggtrade_id_gap",
+                    source="archive",
+                    symbol=self.symbol,
                     details={"day": day.isoformat(), "gaps": agg.gaps_detected},
                 )
         return {"bars": n, "gaps": agg.gaps_detected, "missing_archive": 0}
 
     def repair_flow_rest(
-        self, start_ms: int, end_ms: int, interval: Timeframe = Timeframe.M1,
+        self,
+        start_ms: int,
+        end_ms: int,
+        interval: Timeframe = Timeframe.M1,
         max_pages: int = 2000,
     ) -> dict[str, int]:
         """Rebuild flow bars for [start_ms, end_ms) from REST aggTrades (fromId paging)."""
@@ -468,6 +520,7 @@ class HistoryManager:
             if b.bucket_start_ms + interval.ms <= end_ms and (reached_end or b is not bars[-1]):
                 b.complete = True
         with session_scope(self._factory) as s:
-            n = write_flow_bars(s, bars, exchange=self.exchange, symbol=self.symbol,
-                                interval=interval.value)
+            n = write_flow_bars(
+                s, bars, exchange=self.exchange, symbol=self.symbol, interval=interval.value
+            )
         return {"bars": n, "pages": pages, "gaps": agg.gaps_detected}

@@ -66,7 +66,10 @@ def kline_close_time_anomaly(row: Sequence[Any], timeframe: Timeframe) -> str | 
     expected = open_ms + timeframe.ms - 1
     if close_ms == expected:
         return None
-    return f"close time {close_ms} != open + {timeframe} - 1 ({expected}), off by {close_ms - expected} ms"
+    return (
+        f"close time {close_ms} != open + {timeframe} - 1 ({expected}), "
+        f"off by {close_ms - expected} ms"
+    )
 
 
 def parse_kline_row(
@@ -274,9 +277,7 @@ class OrderBookSnapshot:
         return (b - a) / (b + a)
 
 
-def parse_depth(
-    obj: dict[str, Any], *, symbol: str, local_ts_ms: int
-) -> OrderBookSnapshot:
+def parse_depth(obj: dict[str, Any], *, symbol: str, local_ts_ms: int) -> OrderBookSnapshot:
     """REST /depth response or WS partial-depth payload (same shape)."""
 
     def levels(raw: Sequence[Sequence[Any]]) -> tuple[BookLevel, ...]:
