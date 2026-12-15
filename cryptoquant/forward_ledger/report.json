@@ -1,5 +1,5 @@
 {
-  "generated_at_ms": 1797308665933,
+  "generated_at_ms": 1797314772013,
   "freeze": {
     "strategy": "ema_4h_crossover",
     "strategy_version": "forward-1",
@@ -14,20 +14,22 @@
     "latest": null
   },
   "monitoring": {
-    "runs": 1,
+    "runs": 11,
     "decisions_with_timely_run": 0,
     "decision_coverage": null,
-    "ws_sessions": 1,
+    "ws_sessions": 11,
     "ws_observation_errors": 0,
     "ws_reconnects": 0,
     "ws_sessions_disconnected_at_check": 0,
-    "ws_messages": 26682,
+    "ws_messages": 292896,
     "ws_invalid_messages": 0,
     "book_gaps": 0,
     "book_corruptions": 0,
-    "liquidity_observations": 1,
-    "liquidity_vetoes": 0,
-    "liquidity_veto_reasons": {},
+    "liquidity_observations": 11,
+    "liquidity_vetoes": 1,
+    "liquidity_veto_reasons": {
+      "volatile_book": 1
+    },
     "rest_rejected_rows": 0,
     "events": {},
     "max_abs_clock_offset_ms": 6
