@@ -410,3 +410,26 @@ confidence, R multiples, heartbeat state) are N/A with the reason.
 **State at delivery:** the production ledger holds no workflow run, so the experiment
 shows as NOT STARTED and the forward figures are N/A. `FORWARD_EXPERIMENT_ENABLED`, the
 workflows and `main` were not changed.
+
+## Phase 6 launch: production forward experiment started (2026-12-15)
+
+- **Approval.** The owner authorized the launch. The owner confirmed the prerequisites
+  that could not be checked from the session: the Healthchecks settings, that the
+  variable was absent before launch, and collaborator access.
+- **Final test.** Final test-mode validation with driver `8be8683`: run 49640619757,
+  status `ok`, test-ledger commit `3912107`.
+- **Workflow on `main`.** `forward-step.yml` was added to `main` in `7cca862`,
+  byte-identical (blob `2bd342a`). `[skip ci]` kept the old CI and Docker workflows from
+  running, and no run of either was recorded.
+- **First production run.** Run 49643462043 (`workflow_dispatch`, 20:46:25 UTC) finished
+  `ok`:
+  - fingerprint verified and frozen paths identical;
+  - ledger commit `b4da3f7`, which is append-only against `c7de54b`;
+  - 3 decisions recorded, all FLAT `no_trade`;
+  - no fills, paper position flat;
+  - paper mode only; no exchange order is possible;
+  - heartbeat success ping sent.
+- **Deviation.** The delayed start is recorded as D1 in `FORWARD_PROTOCOL.md` §12.
+- **Next owner actions.**
+  - Keep-alive commits to `main` with `[skip ci]` on about 2027-01-14 and 2027-02-13.
+  - A weekly check: 42 runs per week, the alert issues, and the heartbeat.

@@ -314,5 +314,34 @@ rejections, and in the coverage figure.
 
 ## 12. Deviations
 
-None at the time of the freeze. Any later deviation is listed here with its date and
-impact.
+Any deviation is listed here with its date and impact.
+
+**D1 (2026-12-15). Delayed operational start.**
+
+- The forward start stays 2026-12-15 08:00 UTC. The frozen code (commit `b5e4af5`), the
+  configuration and the fingerprint `0d54faed…5fe9` are unchanged. The production
+  preflight verified the fingerprint and the frozen paths.
+- **Launch sequence (all UTC, 2026-12-15).**
+  - 20:32: final test-mode validation on `forward-ledger-test`, run 49640619757: `ok`.
+  - 20:36:44: the validated workflow (blob `2bd342a`) was added to `main` in commit
+    `7cca862`.
+  - About 20:43–20:44: the owner set `FORWARD_EXPERIMENT_ENABLED=true`.
+  - 20:46:25: the first production run was dispatched manually (`workflow_dispatch`,
+    GitHub Actions run 49643462043). Its step started at 20:47:09.
+  - 20:48:50: the run committed the ledger as `b4da3f7`, with status `ok` and a
+    successful heartbeat ping.
+- **Launch timing and prices.** The launch was not timed by price. The owner decided to
+  launch after the pre-launch audit, which had already reported the 12:00 and 16:00 UTC
+  decisions as FLAT, about 15% from a crossover. That state made no paper order due
+  whenever the launch happened, so the launch time could not select a trade.
+- **Late decisions.**
+  - The decisions for the 4h closes at 12:00 and 16:00 UTC were recorded at 20:47:10,
+    527.2 and 287.2 minutes after their closes, which is outside the 60-minute window.
+  - The 20:00 UTC decision was recorded 47.2 minutes after its close, within the window.
+  - All three were FLAT (`no_trade`), equal to the flat paper position. No paper order
+    was due or lost, and the paper position stayed flat.
+- **Impact.**
+  - The signal ledger and the §8 evaluation are unaffected: they are rebuilt from
+    candles from the forward start, and the 12-week clock runs from the forward start.
+  - Decision coverage is reduced by 2 decisions (12:00 and 16:00).
+  - No decision was backfilled, re-timed or excluded.
