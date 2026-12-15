@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Connection, Engine, create_engine, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -40,12 +41,66 @@ def create_db_engine(url: str, *, echo: bool = False) -> Engine:
     return engine
 
 
-def init_db(engine: Engine) -> None:
-    """Create missing tables and record the schema version. Idempotent.
+def _migrate_1_to_2(conn: Connection) -> None:
+    """Add order-book provenance columns. v1 snapshots came from the 20-level partial
+    stream, so their 10 bps band depth is a lower bound: say so in the row."""
+    for col, typ in (
+        ("source", "VARCHAR(32)"),
+        ("bid_coverage_bps", "FLOAT"),
+        ("ask_coverage_bps", "FLOAT"),
+        ("metrics", "JSON"),
+    ):
+        conn.execute(text(f"ALTER TABLE orderbook_snapshots ADD COLUMN {col} {typ}"))
+    conn.execute(
+        text(
+            "UPDATE orderbook_snapshots SET source = 'partial_stream', metrics = :m "
+            "WHERE source IS NULL"
+        ),
+        {
+            "m": json.dumps(
+                {
+                    "note": "schema v1 row from the top-20 partial stream; band depth "
+                    "fields are lower bounds (coverage under 1 bps)"
+                }
+            )
+        },
+    )
 
-    Schema migrations (Alembic) will be introduced with the PostgreSQL upgrade; until
-    then a version mismatch is reported rather than silently ignored.
+
+# version -> step that upgrades it to version + 1 (tables new in a version are created
+# by create_all; steps only alter existing tables).
+_MIGRATIONS = {1: _migrate_1_to_2}
+
+
+def _current_version(engine: Engine) -> int | None:
+    if not inspect(engine).has_table("system_state"):
+        return None
+    with Session(engine) as session:
+        row = session.get(SystemStateRow, "schema_version")
+        return None if row is None else int(row.value["version"])
+
+
+def init_db(engine: Engine) -> None:
+    """Create missing tables, apply known migrations, record the schema version.
+
+    Idempotent. An unknown (newer or unmigratable) version is an error, never ignored.
     """
+    version = _current_version(engine)
+    if version is not None and version < SCHEMA_VERSION:
+        with engine.begin() as conn:
+            while version < SCHEMA_VERSION:
+                step = _MIGRATIONS.get(version)
+                if step is None:
+                    raise RuntimeError(f"no migration from schema version {version}")
+                step(conn)
+                version += 1
+            conn.execute(
+                text(
+                    "UPDATE system_state SET value = :v, updated_at_ms = :t "
+                    "WHERE key = 'schema_version'"
+                ),
+                {"v": json.dumps({"version": version}), "t": utc_now_ms()},
+            )
     Base.metadata.create_all(engine)
     with Session(engine) as session, session.begin():
         row = session.get(SystemStateRow, "schema_version")

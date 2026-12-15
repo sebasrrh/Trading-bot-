@@ -108,6 +108,9 @@ class DataConfig(_Section):
     orderbook_depth_levels: int = Field(20, ge=1, le=5000)
     # The partial book depth stream only offers 5, 10 or 20 levels.
     stream_depth_levels: Literal[5, 10, 20] = 20
+    # "diff": full local book from the diff-depth stream (Phase 4 default);
+    # "partial": top-N partial book only (coverage under 1 bps for BTC/USDT).
+    depth_stream: Literal["diff", "partial"] = "diff"
     min_history_bars: int = Field(400, ge=50)
     stream_stale_seconds: float = Field(30.0, gt=0, le=600)
     ws_max_connection_hours: float = Field(23.0, gt=0, lt=24)
@@ -125,12 +128,43 @@ class LiquidityConfig(_Section):
     min_depth_quote: float = Field(ge=0)
     max_participation_of_depth: float = Field(gt=0, le=1)
     max_slippage_bps: float = Field(gt=0)
+    max_book_age_ms: int = Field(2000, gt=0)
+    max_stream_silence_ms: int = Field(5000, gt=0)
+    min_levels_per_side: int = Field(20, ge=1)
+    abnormal_spread_multiple: float = Field(5.0, gt=1)
+    abnormal_spread_floor_bps: float = Field(1.0, ge=0)
+    depth_collapse_fraction: float = Field(0.2, gt=0, lt=1)
+    max_mid_range_bps: float = Field(30.0, gt=0)
+    volatility_window_seconds: int = Field(60, ge=1)
+    baseline_window_seconds: int = Field(900, ge=10)
+    min_baseline_samples: int = Field(30, ge=1)
+    max_ticker_book_divergence_bps: float = Field(5.0, gt=0)
+    depth_bands_bps: tuple[float, ...] = (1.0, 5.0, 10.0, 25.0, 50.0)
+    depth_levels: tuple[int, ...] = (1, 5, 10, 20)
+    snapshot_levels: int = Field(1000, ge=5, le=5000)
+    min_coverage_bps: float = Field(15.0, gt=0)
+    store_levels: int = Field(100, ge=1, le=5000)
+    probe_notionals_quote: tuple[float, ...] = (25.0, 1000.0, 10000.0, 100000.0, 1000000.0)
+    probe_interval_seconds: int = Field(15, ge=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> LiquidityConfig:
+        if self.min_coverage_bps < self.depth_band_bps:
+            raise ValueError(
+                "min_coverage_bps must be >= depth_band_bps, otherwise band "
+                "depth would routinely be a lower bound"
+            )
+        if self.volatility_window_seconds > self.baseline_window_seconds:
+            raise ValueError("volatility window longer than the baseline window")
+        return self
 
 
 class CostConfig(_Section):
     taker_fee_bps: float = Field(ge=0)
     maker_fee_bps: float = Field(ge=0)
-    base_slippage_bps: float = Field(ge=0)
+    latency_slippage_bps: float = Field(ge=0)
+    modelled_half_spread_bps: float = Field(0.5, ge=0)
+    modelled_impact_bps: float = Field(0.5, ge=0)
     latency_ms: int = Field(ge=0)
     fee_stress_multipliers: tuple[float, ...] = (1.0, 1.5, 2.0)
     slippage_stress_multipliers: tuple[float, ...] = (1.0, 2.0, 4.0)

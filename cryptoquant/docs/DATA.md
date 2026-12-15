@@ -10,7 +10,7 @@ on 2026-12-14.
 | Source | Endpoint | Used for |
 |---|---|---|
 | REST (market data only) | `https://data-api.binance.vision/api/v3` | recent candles, gap repair, depth, trades, best bid/ask, symbol filters, server time, USDT/MXN |
-| WebSocket (market data only) | `wss://data-stream.binance.vision/stream?streams=...` | live closed candles (`x=true`), aggTrades, bookTicker, depth20@100ms |
+| WebSocket (market data only) | `wss://data-stream.binance.vision/stream?streams=...` | live closed candles (`x=true`), aggTrades, bookTicker, diff depth `@depth@100ms` (full local book, Phase 4; `data.depth_stream: partial` selects depth20) |
 | Bulk archives | `https://data.binance.vision/data/spot/...` | multi-year candle history, aggTrades history (SHA-256 verified) |
 
 `api.binance.com` returned **HTTP 451 (restricted location)** from the development
@@ -80,8 +80,11 @@ order-book age. Any failure returns rejection codes (`data_stale`, `data_incompl
 * aggregates aggTrades into 1-minute taker-flow bars. A bar is `complete` only when its start
   and end are both proven and its aggTrade ids are contiguous. The first bar after
   connecting is always incomplete; incomplete bars are rebuilt from REST every 5 minutes
-* keeps the latest best bid/ask and depth in memory and stores a depth snapshot every
-  `orderbook_snapshot_interval_seconds` (REST fallback if the stream's depth is stale)
+* keeps a full local order book in sync from the diff-depth stream and stores a snapshot
+  with metrics every `orderbook_snapshot_interval_seconds` (REST fallback if the book is
+  unavailable), plus liquidity-gate probes every 15 s (see docs/LIQUIDITY.md). Phase 2
+  snapshots came from the 20-level stream: their 10 bps depth is a lower bound (labelled
+  by the v2 migration)
 * refreshes symbol filters, USDT/MXN and the clock offset periodically; writes a heartbeat
   with the current quality verdict to `system_state` every 10 s
 

@@ -43,6 +43,7 @@ data:
   orderbook_max_age_seconds: 5
   orderbook_depth_levels: 100
   stream_depth_levels: 20
+  depth_stream: diff               # diff = full local book; partial = top-N only
   # EMA-200 on 4h needs warm-up; fewer bars than this means NO TRADE.
   min_history_bars: 400
   # No stream message for this long => reconnect and repair gaps via REST.
@@ -60,14 +61,41 @@ data:
     backoff_max_seconds: 60.0
     request_timeout_seconds: 10.0
 
+# Liquidity gate (Phase 4). Applies ONLY to live observed order books; historical
+# backtests use the modelled costs below instead. See docs/LIQUIDITY.md.
 liquidity:
   max_spread_bps: 5.0
   # Depth is summed per side within this distance of the mid price.
   depth_band_bps: 10.0
-  min_depth_quote: 25000.0
+  min_depth_quote: 25000.0           # per side, within depth_band_bps
   # Our order may consume at most this fraction of displayed depth in the band.
   max_participation_of_depth: 0.01
+  # Max book cost (half spread + impact) per side, vs mid.
   max_slippage_bps: 5.0
+  max_book_age_ms: 2000              # book older than this -> NO TRADE
+  max_stream_silence_ms: 5000        # no stream message for this long -> NO TRADE
+  min_levels_per_side: 20
+  # Abnormal spread: above both the floor and multiple x rolling median spread.
+  abnormal_spread_multiple: 5.0
+  abnormal_spread_floor_bps: 1.0
+  # Depth collapse: band depth below this fraction of its rolling median.
+  depth_collapse_fraction: 0.2
+  # Volatile book: mid range over the window above this.
+  max_mid_range_bps: 30.0
+  volatility_window_seconds: 60
+  baseline_window_seconds: 900
+  min_baseline_samples: 30           # fewer samples -> abnormal checks impossible -> NO TRADE
+  max_ticker_book_divergence_bps: 5.0
+  # Reporting metrics.
+  depth_bands_bps: [1.0, 5.0, 10.0, 25.0, 50.0]
+  depth_levels: [1, 5, 10, 20]
+  # Local book: REST snapshot depth used to sync (weight 50 for 501-1000 levels).
+  snapshot_levels: 1000
+  min_coverage_bps: 15.0             # resync when the trusted range shrinks below this
+  store_levels: 100                  # levels per side persisted with each snapshot
+  # Hypothetical order sizes evaluated on every stored snapshot, for analysis only.
+  probe_notionals_quote: [25.0, 1000.0, 10000.0, 100000.0, 1000000.0]
+  probe_interval_seconds: 15
 
 costs:
   # Binance spot base-tier fees, to be overwritten by fetched/verified values.
@@ -75,7 +103,13 @@ costs:
   # liquidity role from how the fill actually happened.
   taker_fee_bps: 10.0
   maker_fee_bps: 10.0
-  base_slippage_bps: 1.0
+  # Adverse move between decision and fill. Not measured: an assumption. It is NOT
+  # spread or book impact (those are separate components; see costs.py).
+  latency_slippage_bps: 1.0
+  # Used only where no order book was observed (historical backtests). Deliberately
+  # far above the observed BTC/USDT half spread (~0.001 bps at a 0.01 tick).
+  modelled_half_spread_bps: 0.5
+  modelled_impact_bps: 0.5
   latency_ms: 250
   # Sensitivity analysis multipliers applied in backtests.
   fee_stress_multipliers: [1.0, 1.5, 2.0]

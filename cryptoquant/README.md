@@ -2,7 +2,7 @@
 
 Quantitative research and **paper-trading** system for BTC/USDT spot on Binance.
 
-> **Status: Phase 3 of 10 (indicators, regimes, rule-based strategies) complete.**
+> **Status: Phase 4 of 10 (order book and liquidity gate) complete.**
 > Signals are computed but have not been backtested; no model exists yet. Nothing in this project has demonstrated profitability, and nothing will be
 > claimed without statistically credible out-of-sample and forward-test evidence.
 >
@@ -18,6 +18,7 @@ nothing with the TypeScript Tradeboard app at the repository root.
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Components, data flow, conventions, safety layers, schema, validation method, phase plan |
 | [docs/DATA.md](docs/DATA.md) | Data sources, formats, pitfalls found in real data, gaps, quality gate, live collector |
+| [docs/LIQUIDITY.md](docs/LIQUIDITY.md) | Local order book, observed vs modelled liquidity, liquidity gate, cost accounting |
 | [docs/RESEARCH_NOTES.md](docs/RESEARCH_NOTES.md) | Data/capital/cost limitations and critique of the strategy hypothesis |
 | [docs/PHASE_LOG.md](docs/PHASE_LOG.md) | What each phase delivered, test results, assumptions, open issues |
 
@@ -70,6 +71,11 @@ cryptoquant collect --duration-seconds 600
 # Indicators, regimes, strategies (local database only)
 cryptoquant signals --since 2024-01-01        # regime and signal counts + latest bar explained
 cryptoquant lookahead-check --since 2018-01-01 --cuts 12   # exit 2 if anything uses future data
+
+# Order book and liquidity (live, public data)
+cryptoquant orderbook-validate --checks 8      # local book vs fresh Binance snapshots
+cryptoquant liquidity-check --seconds 60 --notional 25 10000   # gate verdicts; exit 2 on veto
+cryptoquant liquidity-report --since 2026-12-15  # rejection rates/examples from stored checks
 ```
 
 Network hosts needed: `data-api.binance.vision`, `data-stream.binance.vision`,

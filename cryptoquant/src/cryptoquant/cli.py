@@ -330,6 +330,181 @@ def _cmd_lookahead_check(cfg: AppConfig, args: argparse.Namespace) -> int:
     return 0 if ok else 2
 
 
+def _cmd_liquidity_check(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Watch the live book for a while, then run the gate for the given sizes."""
+    import asyncio
+
+    from cryptoquant.data.binance import PublicMarketDataClient
+    from cryptoquant.db.repository import write_liquidity_check
+    from cryptoquant.microstructure.live import BookSession
+
+    client = PublicMarketDataClient(cfg)
+    session = BookSession(cfg, client)
+
+    async def main() -> list[Any]:
+        task = asyncio.create_task(session.run())
+        await asyncio.sleep(args.seconds)
+        verdicts = [session.check(n) for n in args.notional]
+        session.stop()
+        await task
+        return verdicts
+
+    verdicts = asyncio.run(main())
+    engine = create_db_engine(cfg.database.url, echo=cfg.database.echo)
+    init_db(engine)
+    with session_scope(make_session_factory(engine)) as s:
+        for v in verdicts:
+            write_liquidity_check(s, v, symbol=cfg.market.symbol, purpose="manual")
+    _print([v.as_dict() for v in verdicts])
+    return 0 if all(v.ok for v in verdicts) else 2
+
+
+def _cmd_orderbook_validate(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Compare the live local book with freshly seeded books on real data."""
+    import asyncio
+
+    from cryptoquant.data.binance import PublicMarketDataClient
+    from cryptoquant.microstructure.live import BookSession
+
+    client = PublicMarketDataClient(cfg)
+    session = BookSession(cfg, client)
+
+    async def main() -> list[Any]:
+        task = asyncio.create_task(session.run())
+        results = []
+        await asyncio.sleep(args.warmup)
+        for _ in range(args.checks):
+            res = await session.validate_once()
+            results.append(res)
+            await asyncio.sleep(args.interval)
+        session.stop()
+        await task
+        return results
+
+    results = asyncio.run(main())
+    report = [
+        None
+        if r is None
+        else {
+            "at": ms_to_dt(r.at_ms).isoformat(),
+            "update_id": r.update_id,
+            "compared_levels": r.compared_levels,
+            "mismatched_levels": r.mismatched_levels,
+            "best_bid_equal": r.best_bid_equal,
+            "best_ask_equal": r.best_ask_equal,
+            "primary_coverage_bps": [round(x, 2) for x in r.primary_coverage_bps],
+            "examples": r.examples,
+        }
+        for r in results
+    ]
+    ok = all(r is not None and r.ok for r in results)
+    _print(
+        {
+            "ok": ok,
+            "book_syncs": session.book.syncs,
+            "gaps_detected": session.book.gaps_detected,
+            "corruptions": session.book.corruptions_detected,
+            "checks": report,
+        }
+    )
+    return 0 if ok else 2
+
+
+def _cmd_liquidity_report(cfg: AppConfig, args: argparse.Namespace) -> int:
+    """Rejection rates, reasons and examples from stored liquidity checks."""
+    import statistics
+    from collections import Counter
+
+    from sqlalchemy import select
+
+    from cryptoquant.db.models import LiquidityCheckRow, OrderBookSnapshotRow
+
+    engine = create_db_engine(cfg.database.url, echo=cfg.database.echo)
+    init_db(engine)
+    start = _date_ms(args.since)
+    out: dict[str, Any] = {"by_notional": {}, "examples_rejected": [], "snapshots": {}}
+    with session_scope(make_session_factory(engine)) as s:
+        rows = (
+            s.execute(
+                select(LiquidityCheckRow)
+                .where(
+                    LiquidityCheckRow.ts_ms >= start, LiquidityCheckRow.purpose.in_(args.purpose)
+                )
+                .order_by(LiquidityCheckRow.ts_ms)
+            )
+            .scalars()
+            .all()
+        )
+        for n in sorted({r.quote_notional for r in rows}):
+            sub = [r for r in rows if r.quote_notional == n]
+            rej = [r for r in sub if not r.ok]
+            costs = [r.round_trip_cost_bps for r in sub if r.round_trip_cost_bps is not None]
+            out["by_notional"][f"{n:g}"] = {
+                "checks": len(sub),
+                "rejected": len(rej),
+                "rejection_rate": round(len(rej) / len(sub), 4),
+                "reasons": dict(Counter(x for r in rej for x in r.reasons).most_common()),
+                "median_round_trip_cost_bps": statistics.median(costs) if costs else None,
+                "max_round_trip_cost_bps": max(costs) if costs else None,
+            }
+        seen: set[tuple[str, ...]] = set()
+        for r in rows:
+            key = tuple(r.reasons)
+            if r.ok or key in seen:
+                continue
+            seen.add(key)
+            out["examples_rejected"].append(
+                {
+                    "at": ms_to_dt(r.ts_ms).isoformat(),
+                    "quote_notional": r.quote_notional,
+                    "reasons": r.reasons,
+                    "spread_bps": r.spread_bps,
+                    "checks": {
+                        k: r.checks.get(k)
+                        for k in (
+                            "band_depth_quote",
+                            "participation_of_band_depth",
+                            "max_side_book_cost_bps",
+                            "book_age_ms",
+                            "stream_silence_ms",
+                            "baseline_samples",
+                            "mid_range_bps",
+                            "coverage_bps",
+                        )
+                        if k in r.checks
+                    },
+                }
+            )
+        snaps = (
+            s.execute(
+                select(OrderBookSnapshotRow).where(
+                    OrderBookSnapshotRow.local_ts_ms >= start,
+                    OrderBookSnapshotRow.source.is_not(None),
+                )
+            )
+            .scalars()
+            .all()
+        )
+        v2 = [x for x in snaps if x.metrics and "depth_bands" in x.metrics]
+        if v2:
+            spreads = [x.spread_bps for x in v2]
+            d10 = [min(x.bid_depth_quote or 0, x.ask_depth_quote or 0) for x in v2]
+            out["snapshots"] = {
+                "count": len(v2),
+                "sources": dict(Counter(x.source for x in v2)),
+                "spread_bps": {"median": statistics.median(spreads), "max": max(spreads)},
+                f"min_side_depth_{cfg.liquidity.depth_band_bps:g}bps_quote": {
+                    "median": statistics.median(d10),
+                    "min": min(d10),
+                },
+                "min_coverage_bps": min(
+                    min(x.bid_coverage_bps or 0, x.ask_coverage_bps or 0) for x in v2
+                ),
+            }
+    _print(out)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="cryptoquant", description=__doc__)
     parser.add_argument("--config", help="YAML config file (default: config/default.yaml)")
@@ -367,6 +542,16 @@ def build_parser() -> argparse.ArgumentParser:
     la.add_argument("--until")
     la.add_argument("--cuts", type=int, default=10)
     la.add_argument("--seed", type=int, default=0)
+    lq = sub.add_parser("liquidity-check", help="live liquidity gate verdicts; exit 2 on veto")
+    lq.add_argument("--seconds", type=float, default=60.0, help="observe before judging")
+    lq.add_argument("--notional", type=float, nargs="+", default=[25.0], help="quote sizes")
+    ov = sub.add_parser("orderbook-validate", help="local book vs fresh snapshots (real data)")
+    ov.add_argument("--checks", type=int, default=5)
+    ov.add_argument("--interval", type=float, default=10.0)
+    ov.add_argument("--warmup", type=float, default=5.0)
+    lr = sub.add_parser("liquidity-report", help="rejection rates and examples from stored checks")
+    lr.add_argument("--since", required=True)
+    lr.add_argument("--purpose", nargs="+", default=["probe", "decision", "manual"])
     return parser
 
 
@@ -384,6 +569,9 @@ _COMMANDS = {
     "collect": _cmd_collect,
     "signals": _cmd_signals,
     "lookahead-check": _cmd_lookahead_check,
+    "liquidity-check": _cmd_liquidity_check,
+    "orderbook-validate": _cmd_orderbook_validate,
+    "liquidity-report": _cmd_liquidity_report,
 }
 
 

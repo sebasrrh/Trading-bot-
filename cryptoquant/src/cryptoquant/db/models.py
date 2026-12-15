@@ -30,7 +30,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Base(DeclarativeBase):
@@ -115,6 +115,13 @@ class OrderBookSnapshotRow(Base):
     # Top-N levels as [[price, qty], ...]
     bids: Mapped[list[Any]] = mapped_column(JSON)
     asks: Mapped[list[Any]] = mapped_column(JSON)
+    # v2: provenance and completeness. ``source`` is a BookSource value; coverage is how
+    # far from mid each side is known to be complete. Band depth beyond the coverage is
+    # a lower bound. Rows written by schema v1 came from the 20-level partial stream.
+    source: Mapped[str | None] = mapped_column(String(32))
+    bid_coverage_bps: Mapped[float | None] = mapped_column(Float)
+    ask_coverage_bps: Mapped[float | None] = mapped_column(Float)
+    metrics: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 class MarketMetadataRow(Base):
@@ -211,6 +218,31 @@ class DataQualityEventRow(Base):
     timeframe: Mapped[str | None] = mapped_column(String(8))
     issue: Mapped[str] = mapped_column(String(64))
     details: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class LiquidityCheckRow(Base):
+    """Every liquidity-gate evaluation: probes (hypothetical sizes, analysis only),
+    decisions and manual checks. Always on an observed live book."""
+
+    __tablename__ = "liquidity_checks"
+    __table_args__ = (Index("ix_liq_symbol_ts", "symbol", "ts_ms"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    ts_ms: Mapped[int] = mapped_column(BigInteger)
+    symbol: Mapped[str] = mapped_column(String(32))
+    purpose: Mapped[str] = mapped_column(String(16))  # probe | decision | manual
+    quote_notional: Mapped[float] = mapped_column(Float)
+    ok: Mapped[bool] = mapped_column(Boolean)
+    reasons: Mapped[list[Any]] = mapped_column(JSON)
+    book_source: Mapped[str | None] = mapped_column(String(32))
+    book_age_ms: Mapped[int | None] = mapped_column(BigInteger)
+    book_update_id: Mapped[int | None] = mapped_column(BigInteger)
+    spread_bps: Mapped[float | None] = mapped_column(Float)
+    entry_book_cost_bps: Mapped[float | None] = mapped_column(Float)
+    exit_book_cost_bps: Mapped[float | None] = mapped_column(Float)
+    round_trip_cost_bps: Mapped[float | None] = mapped_column(Float)
+    checks: Mapped[dict[str, Any]] = mapped_column(JSON)
+    cost: Mapped[dict[str, Any] | None] = mapped_column(JSON)
 
 
 # ------------------------------------------------------------------ models & strategy

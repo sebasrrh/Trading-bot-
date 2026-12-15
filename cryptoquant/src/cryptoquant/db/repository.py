@@ -20,6 +20,7 @@ from cryptoquant.core.types import Candle, RiskEventType, Severity
 from cryptoquant.db.models import (
     CandleRow,
     DataQualityEventRow,
+    LiquidityCheckRow,
     MarketMetadataRow,
     OrderBookSnapshotRow,
     RiskEventRow,
@@ -29,7 +30,9 @@ from cryptoquant.db.models import (
 
 if TYPE_CHECKING:
     from cryptoquant.data.flow import FlowBar
-    from cryptoquant.data.parsing import MarketMetadata, OrderBookSnapshot
+    from cryptoquant.data.parsing import MarketMetadata
+    from cryptoquant.microstructure.book import BookView
+    from cryptoquant.microstructure.gate import LiquidityVerdict
 
 
 def _insert_for(session: Session) -> Any:
@@ -253,29 +256,87 @@ def write_flow_bars(
 
 
 def write_orderbook_snapshot(
-    session: Session, ob: OrderBookSnapshot, *, exchange: str, band_bps: float, levels: int
-) -> None:
-    bid_d, ask_d = ob.depth_quote_within(band_bps)
+    session: Session,
+    view: BookView,
+    *,
+    exchange: str,
+    band_bps: float,
+    store_levels: int,
+    metrics: dict[str, Any] | None = None,
+) -> int | None:
+    """Persist an observed book (top ``store_levels`` per side) with its provenance.
+
+    Band depth and imbalance are computed from the full view; ``bid/ask_coverage_bps``
+    record how far that view was complete. Returns the row id (None if a snapshot with
+    the same local timestamp already exists).
+    """
+    bid_d, ask_d = view.depth_within(band_bps)
+    b = sum(lv.qty for lv in view.bids[:10])
+    a = sum(lv.qty for lv in view.asks[:10])
     stmt = (
         _insert_for(session)(OrderBookSnapshotRow)
         .values(
             exchange=exchange,
-            symbol=ob.symbol,
-            exchange_ts_ms=None,
-            local_ts_ms=ob.local_ts_ms,
-            last_update_id=ob.last_update_id,
-            best_bid=ob.best_bid,
-            best_ask=ob.best_ask,
-            spread_bps=ob.spread_bps,
+            symbol=view.symbol,
+            exchange_ts_ms=view.exchange_ts_ms,
+            local_ts_ms=view.local_ts_ms,
+            last_update_id=view.update_id,
+            best_bid=view.best_bid,
+            best_ask=view.best_ask,
+            spread_bps=view.spread_bps,
             bid_depth_quote=bid_d,
             ask_depth_quote=ask_d,
-            imbalance=ob.imbalance(levels),
-            bids=[[lv.price, lv.qty] for lv in ob.bids[:levels]],
-            asks=[[lv.price, lv.qty] for lv in ob.asks[:levels]],
+            imbalance=(b - a) / (b + a),
+            bids=[[lv.price, lv.qty] for lv in view.bids[:store_levels]],
+            asks=[[lv.price, lv.qty] for lv in view.asks[:store_levels]],
+            source=view.source.value,
+            bid_coverage_bps=view.bid_coverage_bps,
+            ask_coverage_bps=view.ask_coverage_bps,
+            metrics=metrics,
         )
         .on_conflict_do_nothing(index_elements=["exchange", "symbol", "local_ts_ms"])
+        .returning(OrderBookSnapshotRow.id)
     )
-    session.execute(stmt)
+    return session.execute(stmt).scalar_one_or_none()
+
+
+def write_liquidity_check(
+    session: Session,
+    verdict: LiquidityVerdict,
+    *,
+    symbol: str,
+    purpose: str,
+    book_update_id: int | None = None,
+) -> None:
+    session.add(
+        LiquidityCheckRow(
+            ts_ms=verdict.evaluated_at_ms,
+            symbol=symbol,
+            purpose=purpose,
+            quote_notional=verdict.quote_notional,
+            ok=verdict.ok,
+            reasons=[r.value for r in verdict.reasons],
+            book_source=verdict.book_source,
+            book_age_ms=verdict.book_age_ms,
+            book_update_id=book_update_id,
+            spread_bps=verdict.checks.get("spread_bps"),
+            entry_book_cost_bps=verdict.entry.book_cost_bps if verdict.entry else None,
+            exit_book_cost_bps=verdict.exit.book_cost_bps if verdict.exit else None,
+            round_trip_cost_bps=verdict.cost.total_bps if verdict.cost else None,
+            checks=_jsonable(verdict.checks),
+            cost=verdict.cost.as_dict() if verdict.cost else None,
+        )
+    )
+
+
+def _jsonable(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, list | tuple):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
 
 
 def write_market_metadata(
