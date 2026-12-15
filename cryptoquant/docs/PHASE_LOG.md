@@ -122,3 +122,73 @@ are now a separate `data_gap` block with a 50-bar window; genuine abnormal marke
   from live collection.
 - The trend strategy produces ~20 independent episodes a year: too few for a strong
   statistical test on its own.
+
+## Phase 4: Live order book and liquidity gate (2026-12-15)
+
+**Implemented** (details in `docs/LIQUIDITY.md`)
+- Local order book from the diff-depth stream (`@depth@100ms`) plus a 1000-level REST
+  snapshot, following Binance's documented procedure: buffer, snapshot, drop `u <= id`,
+  apply in order, resync on any gap, crossed book or reconnect. Only the price range
+  that the snapshot covered is trusted; depth outside it is reported as a lower bound.
+- Every book carries its source (`rest_snapshot`, `local_book`, `partial_stream`), local
+  and exchange timestamps and update id. Observed and modelled costs are separate types;
+  each of fee, half spread, impact and latency is counted exactly once per side.
+- Metrics: spread, microprice, depth by bps band and by level, imbalance, concentration
+  (top-level share, HHI), volume-weighted spread, fill walk with impact.
+- Liquidity gate with veto power and 18 reason codes (stale, disconnected, silent,
+  resyncing, incomplete, insufficient coverage, wide or abnormal spread, thin book, depth
+  collapse, order too large, excessive slippage, volatile book, ticker divergence, no
+  baseline, internal error). It prices both the entry and the exit side and fails
+  closed on any exception.
+- Storage (schema v2, with migration from v1): order-book snapshots with source, coverage
+  and metrics; every gate verdict in `liquidity_checks` (purpose probe / event / decision
+  / manual). Phase 2 snapshots are labelled `partial_stream`, with a lower-bound note.
+- CLI: `liquidity-check`, `orderbook-validate`, `liquidity-report`.
+
+**Tests**: 226 offline tests pass (49 new), with 2 network tests deselected; ruff and
+mypy strict are clean. The gate is tested in normal, thin, volatile (mid and spread),
+stale, future-dated, disconnected, silent, resyncing, incomplete, narrow-coverage,
+no-baseline, depth-collapse and ticker-divergence conditions. A fresh clone installs and
+passes.
+
+**Checks on real data**
+- `orderbook-validate`: 8 comparisons over 80 s of the local book against independent
+  REST snapshots (about 2,000 levels each): 0 mismatching levels, identical best bid and
+  ask, 0 gaps, 0 corruptions. Snapshot reach is about 74-79 bps from mid.
+- 30-minute collector run (01:00:43-01:30:45 UTC): 17,943 depth updates, 417,882 book
+  tickers, 27,855 trades, 29 stored snapshots, 0 invalid messages, 0 sequence gaps.
+- Two real WebSocket disconnects (01:10:25 and 01:27:30, "no close frame"). Both
+  reconnected about 1 s later; candles were repaired by REST and the book was resynced
+  within about 2-3 s. No periodic probe fell inside either outage, so the gate's answer
+  during an outage was not observed live. Since then every reconnect stores one
+  `event` check.
+- Observed spread: 0.0022 bps (one tick); median depth within 10 bps on the thinner side
+  2.5M USDT (min 1.7M).
+- Probe rejection rates in that run (119 probes per size):
+
+  | Notional (USDT) | Rejected | Reasons | Median round trip (bps) |
+  |---|---|---|---|
+  | 25 | 3.4% | volatile_book 3, no_baseline 1 | 22.00 |
+  | 1,000 | 3.4% | same | 22.00 |
+  | 10,000 | 3.4% | same | 22.00 |
+  | 100,000 | 100% | order_too_large (above 1% of 10-bps depth) | 22.54 |
+  | 1,000,000 | 100% | order_too_large; once excessive_slippage | 26.83 |
+
+  The round trip is 2 × (10 bps fee + 1 bp latency) plus the observed spread and impact;
+  for small sizes almost all of it is the fee.
+- Rejection examples: 01:01:00 `no_baseline` (25 of 30 samples after start);
+  01:01:30-01:02:00 `volatile_book` (mid moved 30.1-33.9 bps within 60 s, limit 30); 01:14:31
+  1M USDT `excessive_slippage` (one side's book cost 5.53 bps, limit 5).
+
+**Bugs found and fixed**
+- Live run: a probe thread read the book while the event loop updated it (`KeyError`, 3
+  failed probes). The book and monitor are now locked, the gate fails closed on a read
+  error, and a regression test reproduces the race without the lock.
+- The `data/` ignore rule also matched `src/cryptoquant/data/`, so the market-data package
+  had never been committed. The rule is now anchored to the project root.
+
+**Assumptions still needing live observation**: fee tier (10 bps assumed), latency
+slippage (1 bp guessed), uncalibrated gate thresholds (the 30 bps volatility limit
+triggered at 30.1 bps), hidden or iceberg liquidity, cancellations during our latency,
+gate behaviour during an outage, modelled backtest costs that cannot be checked against
+historical books. Our 25 USDT size practically never binds on depth.

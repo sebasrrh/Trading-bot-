@@ -61,7 +61,7 @@ note that their band depth is a lower bound. Measured reach of REST snapshots:
   levels (each band flagged complete or lower bound), concentration (top-level share
   and Herfindahl index within 10 bps), microprice, volume-weighted spread for the probe
   sizes, order-flow imbalance (OFI), trades per second, taker buy/sell volume and CVD.
-* `liquidity_checks`: every gate verdict (probe, decision or manual) with reasons, the
+* `liquidity_checks`: every gate verdict (probe, event, decision or manual; `event` is one check stored at every reconnect) with reasons, the
   key check values, the cost breakdown and the book's update id and age.
 * `data_quality_events`: `book_synced`, `book_sync_failed` (with gap/corruption counts).
 
