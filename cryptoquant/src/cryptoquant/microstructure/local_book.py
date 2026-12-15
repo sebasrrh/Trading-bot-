@@ -14,6 +14,8 @@ Additional safety rules (ours):
 
 * After a disconnect the book is discarded: events sent while we were away are gone.
 * A crossed or locked book after an update is treated as corruption (desync).
+* Public methods hold one lock: the collector reads views from worker threads while
+  the event loop applies updates (a real race, found in a live run).
 * Levels the snapshot did not include are *unknown*; the docs warn they are only learnt
   if they change. The trusted range (``bid_floor``..``ask_ceiling``) is fixed by the
   snapshot, and views expose only levels inside it.
@@ -21,14 +23,27 @@ Additional safety rules (ours):
 
 from __future__ import annotations
 
+import functools
 import logging
+import threading
+from collections.abc import Callable
 from enum import StrEnum
+from typing import Any
 
 from cryptoquant.data.parsing import BookLevel, OrderBookSnapshot
 from cryptoquant.data.stream import DepthDiffEvent
 from cryptoquant.microstructure.book import BookSource, BookView
 
 log = logging.getLogger(__name__)
+
+
+def _locked[F: Callable[..., Any]](fn: F) -> F:
+    @functools.wraps(fn)
+    def wrapper(self: LocalOrderBook, *args: Any, **kwargs: Any) -> Any:
+        with self._lock:
+            return fn(self, *args, **kwargs)
+
+    return wrapper  # type: ignore[return-value]
 
 
 class BookState(StrEnum):
@@ -66,6 +81,7 @@ class LocalOrderBook:
         self.corruptions_detected = 0
         self.syncs = 0
         self.buffer_overflows = 0
+        self._lock = threading.RLock()
 
     # ---------------------------------------------------------------- lifecycle
 
@@ -75,21 +91,25 @@ class LocalOrderBook:
         self.update_id = None
         self.state = state
 
+    @_locked
     def reset(self) -> None:
         """Start (re)building: used at connect and after any desync."""
         self._discard(BookState.SYNCING)
         self._buffer.clear()
 
+    @_locked
     def mark_disconnected(self) -> None:
         self._discard(BookState.DESYNCED)
         self._buffer.clear()
 
     @property
     def needs_snapshot(self) -> bool:
-        return self.state in (BookState.SYNCING, BookState.DESYNCED) and bool(self._buffer)
+        with self._lock:
+            return self.state in (BookState.SYNCING, BookState.DESYNCED) and bool(self._buffer)
 
     # ---------------------------------------------------------------- events
 
+    @_locked
     def on_event(self, ev: DepthDiffEvent) -> None:
         self.last_event_ms = ev.event_ms
         self.last_local_ms = ev.local_ts_ms
@@ -105,6 +125,7 @@ class LocalOrderBook:
             self._buffer = self._buffer[-self.max_buffer :]
             self.buffer_overflows += 1
 
+    @_locked
     def apply_snapshot(self, snap: OrderBookSnapshot) -> SnapshotResult:
         if not self._buffer:
             return SnapshotResult.NO_EVENTS_YET
@@ -163,6 +184,7 @@ class LocalOrderBook:
 
     # ---------------------------------------------------------------- views
 
+    @_locked
     def view(self, max_levels: int | None = None) -> BookView | None:
         """Observed book restricted to the trusted range, or None if not LIVE."""
         if self.state is not BookState.LIVE or self.last_local_ms is None:

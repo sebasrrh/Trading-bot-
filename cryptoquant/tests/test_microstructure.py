@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import threading
 
 import pytest
 
@@ -346,3 +348,46 @@ def test_compare_books_only_inside_both_trusted_ranges() -> None:
     r2 = compare_books(a, diff_qty, 0)
     assert not r2.ok and r2.mismatched_levels == 1
     assert r2.examples[0] == {"side": "bid", "price": 99.0, "primary": 1.0, "fresh": 2.0}
+
+
+def test_local_book_is_safe_across_threads() -> None:
+    """Regression: a live run crashed when a worker thread read the book mid-update."""
+    book = LocalOrderBook("BTC/USDT")
+    book.on_event(diff(10, 11))
+    # Realistic size: ~2,000 levels make the read window long enough to collide.
+    big = OrderBookSnapshot(
+        "BTC/USDT",
+        1_500,
+        10,
+        tuple(BookLevel(round(100.0 - i * 0.01, 2), 1.0) for i in range(1_000)),
+        tuple(BookLevel(round(101.0 + i * 0.01, 2), 1.0) for i in range(1_000)),
+    )
+    book.apply_snapshot(big)
+    errors: list[BaseException] = []
+    stop = threading.Event()
+
+    def reader() -> None:
+        try:
+            while not stop.is_set():
+                book.view()
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(3)]
+    old = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)  # switch threads constantly to expose races
+    try:
+        for t in threads:
+            t.start()
+        uid = 12
+        for i in range(300):
+            p = round(99.9 - (i % 50) * 0.01, 2)  # inside the trusted range
+            book.on_event(diff(uid, uid, bids=[(p, 0.0 if i % 2 else 1.0)]))
+            uid += 1
+    finally:
+        stop.set()
+        for t in threads:
+            t.join()
+        sys.setswitchinterval(old)
+    assert errors == []
+    assert book.state is BookState.LIVE

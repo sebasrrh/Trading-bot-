@@ -16,6 +16,7 @@ summed over a window (base units). Positive = net buying pressure at the touch.
 from __future__ import annotations
 
 import statistics
+import threading
 from collections import deque
 from dataclasses import dataclass
 
@@ -64,35 +65,40 @@ class BookMonitor:
         self._trades: deque[tuple[int, float, bool]] = deque()  # ts, qty, taker_sell
         self._last_ticker: BookTicker | None = None
         self.cvd_base = 0.0
+        # Fed by the event loop, read from worker threads: guard the deques.
+        self._lock = threading.Lock()
 
     # ---------------------------------------------------------------- inputs
 
     def add_book(self, view: BookView) -> None:
-        bid, ask = view.depth_within(self.band_bps)
-        self._samples.append(BookSample(view.local_ts_ms, view.mid, view.spread_bps, bid, ask))
-        self._trim(view.local_ts_ms)
+        with self._lock:
+            bid, ask = view.depth_within(self.band_bps)
+            self._samples.append(BookSample(view.local_ts_ms, view.mid, view.spread_bps, bid, ask))
+            self._trim(view.local_ts_ms)
 
     def add_ticker(self, t: BookTicker) -> None:
-        prev = self._last_ticker
-        self._last_ticker = t
-        if prev is not None:
-            e = 0.0
-            if t.bid >= prev.bid:
-                e += t.bid_qty
-            if t.bid <= prev.bid:
-                e -= prev.bid_qty
-            if t.ask <= prev.ask:
-                e -= t.ask_qty
-            if t.ask >= prev.ask:
-                e += prev.ask_qty
-            self._ofi.append((t.local_ts_ms, e))
-        self._trim(t.local_ts_ms)
+        with self._lock:
+            prev = self._last_ticker
+            self._last_ticker = t
+            if prev is not None:
+                e = 0.0
+                if t.bid >= prev.bid:
+                    e += t.bid_qty
+                if t.bid <= prev.bid:
+                    e -= prev.bid_qty
+                if t.ask <= prev.ask:
+                    e -= t.ask_qty
+                if t.ask >= prev.ask:
+                    e += prev.ask_qty
+                self._ofi.append((t.local_ts_ms, e))
+            self._trim(t.local_ts_ms)
 
     def add_trade(self, trade: AggTrade, local_ts_ms: int) -> None:
-        sell = trade.buyer_is_maker  # buyer is maker -> the taker sold
-        self._trades.append((local_ts_ms, trade.qty, sell))
-        self.cvd_base += -trade.qty if sell else trade.qty
-        self._trim(local_ts_ms)
+        with self._lock:
+            sell = trade.buyer_is_maker  # buyer is maker -> the taker sold
+            self._trades.append((local_ts_ms, trade.qty, sell))
+            self.cvd_base += -trade.qty if sell else trade.qty
+            self._trim(local_ts_ms)
 
     def _trim(self, now_ms: int) -> None:
         while self._samples and self._samples[0].ts_ms < now_ms - self.baseline_ms:
@@ -105,26 +111,27 @@ class BookMonitor:
     # ---------------------------------------------------------------- outputs
 
     def stats(self, now_ms: int) -> MonitorStats:
-        self._trim(now_ms)
-        s = list(self._samples)
-        recent = [x.mid for x in s if x.ts_ms >= now_ms - self.vol_ms]
-        mid_range = (
-            (max(recent) - min(recent)) / statistics.fmean(recent) * 1e4
-            if len(recent) >= 2
-            else None
-        )
-        buys = sum(q for _, q, sell in self._trades if not sell)
-        sells = sum(q for _, q, sell in self._trades if sell)
-        return MonitorStats(
-            samples=len(s),
-            median_spread_bps=statistics.median(x.spread_bps for x in s) if s else None,
-            median_bid_depth=statistics.median(x.bid_depth for x in s) if s else None,
-            median_ask_depth=statistics.median(x.ask_depth for x in s) if s else None,
-            mid_range_bps=mid_range,
-            ofi_base=sum(e for _, e in self._ofi),
-            trades=len(self._trades),
-            trades_per_second=len(self._trades) / (self.flow_ms / 1000),
-            taker_buy_base=buys,
-            taker_sell_base=sells,
-            cvd_base=self.cvd_base,
-        )
+        with self._lock:
+            self._trim(now_ms)
+            s = list(self._samples)
+            recent = [x.mid for x in s if x.ts_ms >= now_ms - self.vol_ms]
+            mid_range = (
+                (max(recent) - min(recent)) / statistics.fmean(recent) * 1e4
+                if len(recent) >= 2
+                else None
+            )
+            buys = sum(q for _, q, sell in self._trades if not sell)
+            sells = sum(q for _, q, sell in self._trades if sell)
+            return MonitorStats(
+                samples=len(s),
+                median_spread_bps=statistics.median(x.spread_bps for x in s) if s else None,
+                median_bid_depth=statistics.median(x.bid_depth for x in s) if s else None,
+                median_ask_depth=statistics.median(x.ask_depth for x in s) if s else None,
+                mid_range_bps=mid_range,
+                ofi_base=sum(e for _, e in self._ofi),
+                trades=len(self._trades),
+                trades_per_second=len(self._trades) / (self.flow_ms / 1000),
+                taker_buy_base=buys,
+                taker_sell_base=sells,
+                cvd_base=self.cvd_base,
+            )
