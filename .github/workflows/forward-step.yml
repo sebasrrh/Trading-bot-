@@ -1,0 +1,114 @@
+# Phase 6 forward-validation experiment: runs the FROZEN `cryptoquant forward-step`.
+# Paper only. No credentials. See cryptoquant/docs/FORWARD_OPERATIONS.md.
+#
+# Safety switches, all required for a production run:
+#   1. This file must be on the default branch (scheduled and dispatched workflows only
+#      run from there). Until launch it lives only on the forward-ledger branches.
+#   2. Repository variable FORWARD_EXPERIMENT_ENABLED must be exactly "true".
+#   3. The ledger branch's code must equal FROZEN_COMMIT and the recomputed fingerprint
+#      must equal FROZEN_FINGERPRINT and freeze.json (checked by ops/forward_ci.py and
+#      again by forward-step itself). Any difference stops the run.
+# Test runs happen only on branch forward-ledger-test, triggered by pushing a change to
+# cryptoquant/ops/TEST_SCENARIO there; they never touch the production ledger.
+name: Forward experiment (paper only)
+
+on:
+  schedule:
+    # 5 minutes after each 4h close (UTC). GitHub may start scheduled runs late.
+    - cron: "5 0,4,8,12,16,20 * * *"
+  workflow_dispatch:
+    inputs:
+      report:
+        description: Also regenerate the weekly reports now
+        type: boolean
+        default: false
+  push:
+    branches: [forward-ledger-test]
+    paths: [cryptoquant/ops/TEST_SCENARIO]
+
+permissions:
+  contents: write   # push ledger commits to the ledger branch (never forced)
+  actions: read     # read this run's queued/started timestamps
+  issues: write     # failure and missed-run alerts
+
+concurrency:
+  # One run at a time per ledger; a queued run waits instead of cancelling the running one.
+  group: forward-${{ github.event_name == 'push' && 'test' || 'production' }}
+  cancel-in-progress: false
+
+env:
+  FROZEN_COMMIT: b5e4af58912319d3db6790ab47ac454f7a371561
+  FROZEN_FINGERPRINT: 0d54faedab800c3aad506eb8edbc1107470e5be6f6736f677ec50f185fd85fe9
+  PAPER_TRADING: "true"
+  LIVE_TRADING_ENABLED: "false"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+jobs:
+  forward-step:
+    if: github.event_name == 'push' || vars.FORWARD_EXPERIMENT_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      MODE: ${{ github.event_name == 'push' && 'test' || 'production' }}
+      LEDGER_BRANCH: ${{ github.event_name == 'push' && 'forward-ledger-test' || 'forward-ledger' }}
+    defaults:
+      run:
+        working-directory: cryptoquant
+    steps:
+      - name: Check out the ledger branch (frozen code + ledger)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.LEDGER_BRANCH }}
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: cryptoquant/ops/requirements-forward.lock
+
+      - name: Install pinned runtime dependencies and the frozen package
+        run: |
+          python -m pip install --no-deps -r ops/requirements-forward.lock
+          python -m pip install --no-deps -e .
+          python -m pip check
+
+      - name: Preflight, frozen forward-step, verify, persist
+        id: run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORWARD_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          scenario=none
+          if [ "$MODE" = test ] && [ -f ops/TEST_SCENARIO ]; then scenario=$(tr -d '[:space:]' < ops/TEST_SCENARIO); fi
+          python ops/forward_ci.py run --mode "$MODE" --branch "$LEDGER_BRANCH" \
+            --expected-fingerprint "$FROZEN_FINGERPRINT" --expected-commit "$FROZEN_COMMIT" \
+            --scenario "$scenario" ${{ inputs.report && '--report' || '' }}
+
+      - name: Keep the unpushed ledger for manual recovery
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v4
+        with:
+          name: forward-ledger-run-${{ github.run_id }}-${{ github.run_attempt }}
+          path: cryptoquant/forward_ledger
+          retention-days: 7
+
+      - name: Alert (failure, refusal or missed slots)
+        if: failure() || cancelled() || steps.run.outputs.missed != '0' && steps.run.outputs.missed != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MISSED: ${{ steps.run.outputs.missed }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          title="Forward experiment alert"
+          if [ "$MODE" = test ]; then title="[TEST] $title"; fi
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body="Run $url ($GITHUB_EVENT_NAME, mode $MODE): job status $JOB_STATUS, missed slots since previous run: ${MISSED:-unknown}. Details: job summary and forward_ledger/ops.jsonl on $LEDGER_BRANCH. (Posted automatically by the forward-step workflow.)"
+          n=$(gh api "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" \
+                --jq "[.[] | select(.title == \"$title\")][0].number // empty")
+          if [ -n "$n" ]; then
+            gh api "repos/$GITHUB_REPOSITORY/issues/$n/comments" -f body="$body" > /dev/null
+          else
+            gh api "repos/$GITHUB_REPOSITORY/issues" -f title="$title" -f body="$body" > /dev/null
+          fi
