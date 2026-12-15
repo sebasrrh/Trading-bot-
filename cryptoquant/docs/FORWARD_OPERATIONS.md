@@ -309,9 +309,14 @@ moved. The first forward bar closes at 12:00 UTC, and its order window ends at
 - **Launch before 12:00 UTC on 2026-12-15:** every forward decision can get a timely
   run.
 - **Launch later:** the first production run records every 4h decision since the start,
-  with its true recording delay. Their orders are rejected (`no_run_within_delay`), and
-  no paper order is backdated. Those decisions count as untimely in the coverage
-  figures, and the protocol's extension rule for too few trades applies.
+  with its true recording delay. Only the **latest** decision can lead to a paper order,
+  and only if it is within 60 minutes. No paper order is backdated. The earlier
+  decisions count as untimely in the decision-coverage figure. They remain in the signal
+  ledger, which is rebuilt from candles and is unaffected (protocol §4.1, §10).
+  (Correction, 2026-12-15: an earlier version said the extension rule covers this. It
+  does not. The §8 extension rule concerns too few trades at a review. The delayed start
+  is handled by §4.2 item 2 and §10, and must be recorded as a deviation under §12; see
+  §12 of this document.)
 
 **Stop or pause.** Set `FORWARD_EXPERIMENT_ENABLED` to anything but `true` (takes effect
 immediately), or disable the workflow in the Actions tab. Resuming continues the same
@@ -511,6 +516,126 @@ See §9 steps 3-8. Steps 1-2 are done; the Healthchecks settings need confirmati
 
 **Timing note.** It is now past 12:00 UTC on 2026-12-15, so the order windows of the
 first forward decisions have already closed. The start date stays 2026-12-15 08:00 UTC.
-The first production run will record those decisions late, with no paper orders, and the
-protocol's extension rule covers the lost decisions.
+See §12 for the delayed-start analysis. (Corrected: the §8 extension rule does not cover
+missed decisions.)
+
+## 12. Independent protocol and production-readiness audit (2026-12-15 18:00 UTC, no production run)
+
+Classifications: PASS, FAIL, WARNING, UNVERIFIED. Nothing was launched, enabled,
+dispatched or pinged.
+
+### 12.1 Delayed start
+
+| Decision (4h close, UTC) | Order window ended | State, from the frozen rule on real data | Effect of no timely run |
+|---|---|---|---|
+| 2026-12-15 12:00 | 13:00 | FLAT, `no_trade` (EMA-50 47,837 < EMA-200 56,441, -15.2%) | none: the paper target equals the flat paper position, so no order is due |
+| 2026-12-15 16:00 | 17:00 | FLAT, `no_trade` (-15.3%) | none, as above |
+| 2026-12-15 20:00 | 21:00 | not yet closed | timely only if a production run starts by about 20:58 UTC |
+
+The states come from the test ledger, which runs the frozen code on the same Binance
+candles. An independent EMA recomputation matched them exactly. Production will record
+identical values unless Binance revises a candle, and any revision is logged.
+
+| Question | Finding | Class |
+|---|---|---|
+| Does the protocol permit late observations? | Yes. §4.2 item 2 says untimely decisions are not traded and are retried at the next decision. §10 says missed runs appear as reduced coverage and never corrupt the signal ledger. §6 records `recorded_at_ms` and `record_delay_ms` for every decision. | PASS |
+| Can they be in the primary experiment? | Yes. The primary evaluation (§8) counts completed **signal-ledger** trades, rebuilt from stored candles from the forward start. They do not depend on when runs happened. The 12-week clock runs from `forward_start_ms` (`report.py`), so the delay does not shorten the window. | PASS |
+| Look-ahead bias | None. Decisions use closed 4h bars only, and a recursive EMA at bar *i* depends only on bars up to *i*. A late recording cannot change the value: checked by independent recomputation. Paper fills use the live book at run time, never a past price. | PASS |
+| Survivorship bias | None from the delay: one pre-registered strategy and asset, fixed before any forward data. The Phase 5 choice of the only surviving strategy is the reason this forward test exists. | PASS |
+| Timing bias | Signal ledger: none. Paper ledger: a launch time chosen after watching the market could, in principle, choose which decision gets traded. Here both missed decisions are FLAT, about 15% from a crossover, so there is no practical exposure. Fix the launch time in writing without reference to price. | WARNING |
+| Does the "extension rule" cover this? | **No.** The §8 extension is about too few trades at a review. The earlier operations note saying so was wrong and is corrected above. The correct provisions are §4.2 item 2 and §10. | FAIL (documentation error, corrected) |
+| Is a formal delayed-start record needed? | Yes. §9 expects a run at every 4h close, and §12 of the protocol requires every deviation to be listed with its date and impact. Changing the start date would be a new experiment (§11), and is neither needed nor recommended. | WARNING, action required at launch |
+
+**Recommendation.**
+
+- Keep the protocol and the forward start unchanged.
+- At launch, add one entry to `FORWARD_PROTOCOL.md` §12 (Deviations), using the protocol's
+  own mechanism. A draft is below; complete it with the actual first-run time.
+- Do not backfill, re-time or exclude any decision.
+- Report decision coverage with and without the pre-launch decisions, as a descriptive
+  note only.
+
+> **DRAFT deviation entry - not applied; to be added at launch with the owner's approval.**
+> *D1 (2026-12-15). Delayed operational start.*
+> - The first production `forward-step` ran at `<first run UTC>`, not at 12:05 UTC.
+> - Decisions for the 4h closes at `<12:00, 16:00, ...>` were recorded late, with their
+>   true `record_delay_ms`. Each was FLAT (`no_trade`), equal to the flat paper position,
+>   so no paper order was due or lost.
+> - Impact: the signal ledger and the §8 evaluation are unaffected. Decision coverage is
+>   reduced by `<n>` decisions.
+> - The forward start, the frozen code and the configuration are unchanged.
+
+### 12.2 Execution timing
+
+| Item | Finding | Class |
+|---|---|---|
+| Cron and UTC | The cron is `5 0,4,8,12,16,20 * * *`, and GitHub evaluates cron in UTC. All ledger times are UTC epoch milliseconds; ruff DTZ forbids naive datetimes. | PASS |
+| Decision timestamps | `decision_at_ms` is the 4h close; `recorded_at_ms` and `record_delay_ms` are written per decision. | PASS |
+| Market data timestamps | Candles are keyed by Binance `open_time_ms`. Only bars closed for 3 s or more are fetched (`candle_close_grace_seconds`). The clock offset to Binance is recorded each run (about 1 ms). | PASS |
+| Per-candle fetch time | Not stored per row. It can be derived from the commit that added the row and from the `runs.jsonl` row (`run_at_ms`, `appended`). | WARNING |
+| Order timestamps | `executed_at_ms` is the **start** of the step, which is also what the 60-minute check uses. The book that prices the fill is read about 90-100 s later. So a fill can use a book up to about 2 min past the limit, and `executed_at_ms` understates the true time. The observation start and length are recorded, so the true time can be reconstructed. This is in frozen code and cannot be changed in this experiment. | WARNING |
+| Maximum delay | 60 min, enforced in frozen code for entries and exits, except forced drawdown exits. | PASS |
+| Stale data | A missing latest bar raises a `stale_data` event, and that decision is not made in that run. The previous decision is at least 4 h old, so its order is rejected: stale data cannot cause an untimely fill. | PASS |
+| Missing slots | Each run appends one `ops.jsonl` row, and `missed_slots_since_last_run` is counted. A missed slot raises an alert, and the heartbeat alerts on silence. | PASS |
+| Duplicates within a window | A second run in the same window finds target = position and places no order. | PASS |
+| Is GitHub fit for purpose? | The frozen strategy decides **every 4 h**; 15m bars are used only for pricing the signal ledger and marking. A 60-minute window holds while GitHub's start lag stays under about 57 min. Drops and lag affect only the paper ledger and its coverage, never the primary signal-ledger evaluation. GitHub would **not** suit a genuine 15-minute decision cadence: 5-minute minimum interval, documented lag and dropped runs. | PASS for this protocol; WARNING if a 15m cadence is ever intended |
+| Lag for this repository | Cannot be measured until scheduled runs exist; `schedule_lag_s` is recorded per run. | UNVERIFIED |
+
+### 12.3 Security
+
+| Item | Finding | Class |
+|---|---|---|
+| Token permissions | `contents: write`, `actions: read`, `issues: write`, the minimum needed. `contents: write` covers **every branch**, including `main` and, by fast-forward, `forward-ledger`. Branch choice is enforced by code, not by permissions. | WARNING |
+| Default workflow-token setting, collaborators, environments | Not readable through this session's proxy. Test runs prove that the token can push. | UNVERIFIED |
+| `workflow_dispatch` | Needs write access. A dispatch from any ref runs in production mode, checks out `forward-ledger` and runs its preflight. But the **workflow file** used is the dispatched ref's copy, so a write-access user could run a modified workflow. | WARNING (write-access holders only) |
+| Forks and pull requests | No `pull_request` trigger, and fork workflows get no secrets. | PASS |
+| Script injection | The only `${{ }}` inside a script is a boolean dispatch input. | PASS |
+| Branch rules | `forward-ledger` is protected against deletion and force pushes (ruleset 29556394, active). `main` and `forward-ledger-test` have no rules. A fast-forward that changes earlier records (by a human or a modified workflow) is **not** blocked by the ruleset. It would be caught by a history audit, not by the per-run check, which compares only against the latest commit. | WARNING |
+| Secrets across branches | `FORWARD_HEARTBEAT_URL` is a repository secret, so test runs on `forward-ledger-test` receive it (verified: "secret is set"). The workflow never pings in test mode. A write-access user could still edit the test-branch workflow to use it. | WARNING |
+| Environment protection | Not used. | WARNING |
+| Concurrency | All production runs share one group, whatever the ref. Test runs cannot reach `forward-ledger` (branch fixed by event; `TEST_LEDGER` marker checked both ways). Non-fast-forward pushes are rejected, and the driver never forces. | PASS |
+| Supply chain | Actions are pinned by tag, not by SHA. Python packages are pinned by version with `--no-deps` but no hashes. Python is `3.13` (minor version only; 3.13.18 observed) and is not fingerprinted, but it is recorded per run. | WARNING |
+| Credentials | No exchange credential exists or is read. Paper mode is checked twice. The checkout token lives in `.git`, which is not uploaded (artifacts contain only `forward_ledger/`). | PASS |
+
+### 12.4 Ledger and data
+
+| Item | Finding | Class |
+|---|---|---|
+| Decisions reproducible | Recomputed from stored candles with an independent EMA: exact match (difference 0.0, states equal). | PASS |
+| Market data reconstructible | The last 12 4h and 34 15m stored candles equal Binance public REST klines (0 mismatches). Every candle field is stored, and Binance's public archive allows a full re-check. | PASS |
+| Paper fills reproducible | No. Only summaries of the order book are stored (mid, book-walk price, spread, impact), not the book. Fills can be audited for consistency, not re-derived. This is a known limit, stated in protocol §4.2. | WARNING |
+| Every input timestamped | Decisions, fills, runs and ops rows: yes. Candles: open time only; fetch time derivable (§12.2). | PASS with WARNING |
+| Missing observations identifiable | Yes: `candle_gap` events, `stale_data` events, `record_delay_ms`, missed slots and heartbeat silence. | PASS |
+| Duplicates detectable | Yes: the verifier enforces unique, increasing decision and fill keys and strictly increasing candles; the step is idempotent. | PASS |
+| Historical immutability | Append-only rules hold per run, deletion and force pushes are blocked, and the production ledger is unchanged since the freeze commit `2025422`. A full-history audit (all commits by the bot, pairwise append-only) is not automated. | WARNING |
+| Independent audit possible | Yes, for the signal ledger and decisions, from git and Binance data. For the paper ledger, as far as the stored summaries allow. | PASS |
+
+### 12.5 Strategy integrity: PASS
+
+- The frozen commit is still `b5e4af58912319d3db6790ab47ac454f7a371561`.
+- The fingerprint `0d54faed…5fe9`, recomputed from a fresh clone of `forward-ledger`,
+  matches `freeze.json` and the workflow pins.
+- Since the frozen commit, only these changed: the workflow, `ops/`, `docs/`, `tests/`,
+  `README.md` and ledger data. Nothing under `src/` or `config/`, and no change to
+  `pyproject.toml`.
+- The dependency lock is unchanged since it was tested (`40e69bb`).
+- The production workflow pins the right commit and fingerprint and checks out
+  `forward-ledger`.
+
+### 12.6 Recommended changes (minimum; none applied without authorization)
+
+1. **At launch: record deviation D1** in protocol §12 (draft above). Required for
+   protocol compliance.
+2. **Launch, if approved, by about 20:58 UTC on 2026-12-15**, so that the 20:00 decision
+   is timely. Otherwise accept further untimely decisions; they go into D1.
+3. **Recommended: automate a full-history ledger audit.** The weekly ops report would
+   check that every `forward-ledger` commit since `2025422` that touches
+   `forward_ledger/` was made by `github-actions[bot]` and is append-only against its
+   parent. This is an operations-only change outside the fingerprint.
+4. **Optional hardening:**
+   - Move `FORWARD_HEARTBEAT_URL` into a GitHub Environment limited to `main` and use it
+     only in the production job, so test branches cannot see it. This needs a workflow
+     change and an owner setting, and must be tested first.
+   - Add a ruleset on `main` blocking deletion and force pushes.
+   - Pin actions by commit SHA, and pip packages by hash.
 
