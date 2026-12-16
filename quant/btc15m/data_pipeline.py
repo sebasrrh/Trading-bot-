@@ -425,8 +425,11 @@ def load_recorded_events(root: str) -> Iterator:
         yield from normalize_raw(rec)
 
 
-def make_synthetic_dataset(days: float = 5.0, seed: int = 7, cadence_s: float = 5.0, progress: bool = True) -> Tuple[pd.DataFrame, EventTape, EngineConfig]:
-    cfg = preset_config("synthetic")
+def make_synthetic_dataset(days: float = 5.0, seed: int = 7, cadence_s: float = 5.0, progress: bool = True,
+                           preset: str = "synthetic") -> Tuple[pd.DataFrame, EventTape, EngineConfig]:
+    """``preset='synthetic_spot'`` replays only the spot venue (the engine
+    ignores perp events), for spot-only live feeds such as Coinbase/Bitstamp."""
+    cfg = preset_config(preset)
     t = time.time()
     tape = generate_synthetic(SyntheticConfig(days=days, seed=seed), progress=progress)
     if progress:

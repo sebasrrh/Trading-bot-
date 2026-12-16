@@ -138,6 +138,12 @@ def fmt_ts(ts_ns: int) -> str:
     )[:-3]
 
 
+def fmt_iso(ts_ns: int) -> str:
+    """Epoch ns -> 'YYYY-MM-DDTHH:MM:SS.ffffffZ' (exchange wire format)."""
+    sec, ns = divmod(int(ts_ns), NS_PER_S)
+    return _dt.datetime.fromtimestamp(sec, tz=_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + f".{ns // 1000:06d}Z"
+
+
 def parse_utc(s: str) -> int:
     """ISO-8601 UTC string -> epoch ns."""
     d = _dt.datetime.fromisoformat(s.replace("Z", "+00:00"))

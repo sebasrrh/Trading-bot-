@@ -22,13 +22,17 @@ Topology::
   inference over latency budget, scoring lag} => ``safe_mode`` => abstain. The
   prediction is still logged for audit.
 
-Run offline against the simulated Binance-format exchange::
+Real-time BTC-USD from Coinbase's public WebSocket (default; no API key)::
 
-    python -m btc15m.live_scorer --model artifacts/model.pkl --sim --sim-speed 40 --duration 120
+    python -m btc15m.live_scorer --check-live          # 5 s connectivity + price check
+    python -m btc15m.live_scorer                        # run (web dashboard on :8765)
+    python -m btc15m.live_scorer --feed bitstamp        # or Bitstamp
+    python -m btc15m.live_scorer --feed binance         # Binance spot + perp (HTTP 451 in the US)
+    python -m btc15m.live_scorer --feed robinhood       # ROBINHOOD_API_KEY / ROBINHOOD_PRIVATE_KEY
 
-Run against Binance (needs network access to the Binance hosts)::
+Offline against the SIMULATOR (synthetic prices around 60,000, not real BTC)::
 
-    python -m btc15m.live_scorer --model artifacts/model.pkl --out live_out
+    python -m btc15m.live_scorer --sim --sim-speed 40 --duration 120
 """
 
 from __future__ import annotations
@@ -47,14 +51,22 @@ import numpy as np
 
 from .core import NS_PER_S, PERP, SPOT, fmt_ts, window_end_ns
 from .live_feed import (
+    FEEDS,
     BinanceEndpoints,
     BinanceRest,
-    BinanceWSProducer,
     Clock,
+    FeedSpec,
     FeedStats,
     RawMsg,
+    RobinhoodAuth,
+    RobinhoodQuoteProducer,
     SimClock,
     SimulatedExchange,
+    StreamBookRest,
+    WSProducer,
+    bitstamp_subscribe,
+    coinbase_subscribe,
+    fetch_text,
     next_seq,
     normalize_raw,
 )
@@ -118,14 +130,37 @@ class LiveConfig:
     out_dir: str = "live_out"
 
 
+def adapt_engine_config(model_cfg: dict, spec: FeedSpec):
+    """Engine config for a live feed: the model's feature definitions, with the
+    transport-level settings (which venues exist, how the book is synced) set
+    by the feed. Returns (EngineConfig, model_feed_mismatch). A mismatch means
+    the model was trained with venues the feed cannot provide (e.g. a Binance
+    perp model on Coinbase spot): its LightGBM inputs would be NaN, so the
+    engine stays in safe mode and the dashboard leads with the formula."""
+    cfg = EngineConfig.from_dict(model_cfg)
+    missing = [v for v in cfg.venues if v not in spec.venues]
+    if cfg.settlement_venue not in spec.venues:
+        raise ValueError(f"feed {spec.name} has no {cfg.settlement_venue} venue")
+    for v in missing:
+        cfg.venues.pop(v)
+    if cfg.lead_venue not in cfg.venues:
+        cfg.lead_venue = cfg.settlement_venue
+    sv = cfg.venues[SPOT]
+    sv.depth_mode, sv.tob_source = spec.depth_mode, spec.tob_source
+    return cfg, bool(missing)
+
+
 class LiveEngine:
     def __init__(self, model: ProbabilityModel, lcfg: LiveConfig, clock: Clock, quotes, dcfg: DecisionConfig,
-                 recorder: Optional[Recorder] = None) -> None:
+                 recorder: Optional[Recorder] = None, engine_cfg: Optional[EngineConfig] = None,
+                 source: Optional[dict] = None, model_feed_mismatch: bool = False) -> None:
         self.model = model
         self.lcfg = lcfg
         self.clock = clock
         self.quotes = quotes
-        self.ecfg = EngineConfig.from_dict(model.engine_cfg)
+        self.ecfg = engine_cfg or EngineConfig.from_dict(model.engine_cfg)
+        self.source = source or {"kind": "sim", "feed": "simulator", "label": "SIMULATOR", "symbol": "SYNTH"}
+        self.model_feed_mismatch = model_feed_mismatch
         self.state = MarketState(self.ecfg)
         self.sched = SnapshotScheduler(lcfg.cadence_s)
         self.decision = DecisionEngine(dcfg)
@@ -214,6 +249,8 @@ class LiveEngine:
                 r.append(f"disconnected_{k}")
         if nan_frac > L.nan_tolerance:
             r.append("nan_features")
+        if self.model_feed_mismatch:
+            r.append("model_feed_mismatch")
         if lat_ms > L.latency_budget_ms:
             r.append("latency_budget")
         if score_lag_ms > L.max_score_lag_ms:
@@ -261,6 +298,7 @@ class LiveEngine:
             "ts": t, "window_id": int(snap["window_id"]), "p_base": pv.get("p_base"), "p_cal": pv.get("p_cal"),
             "p_linear": pv.get("p_linear"), "p_mkt": p_mkt, "S": snap["S"], "K": snap["K"],
             "bankroll": self.decision.bankroll, "safe_mode": bool(reasons), "action": dec.action,
+            "warm": int(snap.get("is_warmed_up", 0) >= 1),
         })
         self.n_scored += 1
         if snap.get("is_warmed_up", 0) >= 1 and math.isfinite(pv.get("p_cal", math.nan)):
@@ -302,7 +340,8 @@ class LiveEngine:
     async def _fetch_snapshot(self, venue: str) -> None:
         try:
             text = await self.rest.depth(venue)
-            self.enqueue(RawMsg(self.clock.now_ns(), venue, "depthSnapshot", text, next_seq()))
+            if text is not None:  # None: the feed re-subscribes and the snapshot arrives on the socket
+                self.enqueue(RawMsg(self.clock.now_ns(), venue, "depthSnapshot", text, next_seq()))
         except Exception as e:  # noqa: BLE001
             fs = self.feed_stats.get(venue)
             if fs:
@@ -311,6 +350,8 @@ class LiveEngine:
             self._resync_inflight[venue] = False
 
     async def oi_loop(self) -> None:
+        if PERP not in self.ecfg.venues:
+            return  # spot-only feed: no open interest
         while not self.stop.is_set():
             try:
                 text = await self.rest.open_interest()
@@ -332,7 +373,7 @@ class LiveEngine:
     def render(self) -> str:
         r = self.last_row
         now = self.clock.now_ns()
-        lines = [f"btc15m live (PAPER ONLY)  {fmt_ts(now)} UTC   speed x{self.clock.speed:g}   scored={self.n_scored}"]
+        lines = [f"btc15m (PAPER ONLY)  source: {self.source_label()}  {fmt_ts(now)} UTC   speed x{self.clock.speed:g}   scored={self.n_scored}"]
         if r:
             T = window_end_ns(int(r["window_id"]))
             lines.append(f"window -> {fmt_ts(T)[11:19]}  tau={r['tau_s']:6.1f}s  K={r['K']:.2f}  S={r['S']:.2f}  z={r.get('z', float('nan')):+.3f}  sigma_ann={r.get('sigma_ann', float('nan')):.3f}")
@@ -360,6 +401,26 @@ class LiveEngine:
         lines.append(f"recorder raw={rw['raw']} scored={rw['scored']} settle={rw['settlement']} dropped={self.rec.dropped}")
         return "\n".join(lines)
 
+    def source_label(self) -> str:
+        return ("LIVE: " + self.source["label"]) if self.source.get("kind") == "live" else "SIMULATOR"
+
+    def tick(self) -> dict:
+        """Light, frequent update for the web page: the latest market state of
+        the settlement venue as of now (every tick, not the 1 s scoring grid)."""
+        now = self.clock.now_ns()
+        v = self.state.settle
+        return {
+            "now": now, "msgs": v.n_msgs,
+            "age_ms": (now - v.last_msg_ts) / 1e6 if v.last_msg_ts else None,
+            "bid": v.bid, "ask": v.ask, "mid": v.mid, "last_trade": v.last_trade_px,
+            "last_trade_age_ms": (now - v.last_trade_ts) / 1e6 if getattr(v, "last_trade_ts", 0) else None,
+            "skew_ms": v.skew.mean if v.skew.n else None,
+        }
+
+    def run_info(self) -> dict:
+        return {"source": self.source, "source_label": self.source_label(), "engine_cfg": self.ecfg.to_dict(),
+                "model_feed_mismatch": self.model_feed_mismatch, "started": fmt_ts(self.clock.now_ns())}
+
     # ---- orchestration -------------------------------------------------------
     def public_state(self) -> dict:
         """Snapshot for the web dashboard (plain JSON types; NaN cleaned by the server)."""
@@ -374,12 +435,12 @@ class LiveEngine:
                 "gaps": h.get(f"{v}_gaps"), "resyncs": h.get(f"{v}_resyncs"), "connected": fs.connected,
                 "reconnects": fs.reconnects, "last_error": fs.last_error,
             })
-        lat = np.array(self.lat_ms) if self.lat_ms else np.array([np.nan])
+        lat = np.array(self.lat_ms) if self.lat_ms else np.array([0.0])
         r = self.last_row or {}
         cur_keys = ("ts", "window_id", "tau_s", "K", "S", "z", "sigma_ann", "p_base", "p_cal", "p_raw", "p_linear",
                     "mkt_bid", "mkt_ask", "action", "reason", "edge", "frac", "contracts", "ev", "bankroll",
                     "safe_mode", "safe_reasons", "infer_ms", "score_lag_ms", "nan_frac", "is_warmed_up",
-                    "vol_pct", "perp_vpin", "spot_obi_l1", "perp_svi_300")
+                    "vol_pct", "perp_vpin", "spot_obi_l1", "perp_svi_300", "n_rv", "last_trade", "elapsed_s")
         cur = {k: r.get(k) for k in cur_keys}
         if r:
             cur["window_end"] = window_end_ns(int(r["window_id"]))
@@ -390,6 +451,8 @@ class LiveEngine:
             hist = [x for x in hist if x["ts"] >= cut]
         return {
             "mode": "live", "now": now, "speed": self.clock.speed, "quote_source": self.quotes.name,
+            "source": dict(self.source, display=self.source_label()), "model_feed_mismatch": self.model_feed_mismatch,
+            "warmup_needed": self.ecfg.warmup_min_rv_returns, "tick": self.tick(),
             "initial_bankroll": self.decision.cfg.initial_bankroll, "current": cur, "history": hist,
             "health": {
                 "venues": venues, "infer_p50": float(np.nanpercentile(lat, 50)), "infer_p99": float(np.nanpercentile(lat, 99)),
@@ -403,6 +466,14 @@ class LiveEngine:
 
     async def run(self, producers: list, rest, duration_s: Optional[float]) -> None:
         self.rest = rest
+        try:
+            import json
+
+            os.makedirs(self.lcfg.out_dir, exist_ok=True)
+            with open(os.path.join(self.lcfg.out_dir, "run_info.json"), "w") as f:
+                json.dump(self.run_info(), f, indent=1)
+        except OSError:
+            pass
         if self.web is not None:
             await self.web.start()
         tasks = [asyncio.create_task(self.consume(), name="consumer"),
@@ -436,28 +507,150 @@ def build_sim(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig):
 
     tape = generate_synthetic(SyntheticConfig(days=a.sim_days, seed=a.seed))
     clock = SimClock(int(tape.regime_ts[0]), a.sim_speed)
-    eng = LiveEngine(model, lcfg, clock, DiffusionProxyQuotes(), DecisionConfig(edge_threshold=a.edge), Recorder(lcfg.out_dir))
+    eng = LiveEngine(model, lcfg, clock, DiffusionProxyQuotes(), DecisionConfig(edge_threshold=a.edge), Recorder(lcfg.out_dir),
+                     source={"kind": "sim", "feed": "simulator", "label": "SIMULATOR", "symbol": "SYNTH",
+                             "note": "Synthetic prices: the generator starts near 60,000. This is not the real BTC price."})
     sim = SimulatedExchange(tape, clock, gap_prob=a.gap_prob)
     eng.feed_stats = sim.stats
     return eng, [sim], sim
 
 
-def build_binance(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig):
+def make_producers(spec: FeedSpec, sink, clock: Clock, symbol: Optional[str] = None):
+    """(producers, feed_stats, rest) for a real exchange feed."""
+    stats: Dict[str, FeedStats] = {v: FeedStats(v) for v in spec.venues}
+    if spec.name == "coinbase":
+        p = WSProducer(SPOT, spec.ws_url, sink, clock, stats[SPOT], stream="cb", subscribe=coinbase_subscribe(symbol or spec.symbol))
+        return [p], stats, StreamBookRest({SPOT: p})
+    if spec.name == "bitstamp":
+        p = WSProducer(SPOT, spec.ws_url, sink, clock, stats[SPOT], stale_s=30.0, stream="bs", subscribe=bitstamp_subscribe(symbol or spec.symbol))
+        return [p], stats, StreamBookRest({SPOT: p})
+    if spec.name == "binance":
+        ep = BinanceEndpoints(symbol=symbol or spec.symbol)
+        prods = [WSProducer(v, ep.fmt(url), sink, clock, stats[v]) for v, url in ((SPOT, ep.spot_ws), (PERP, ep.perp_ws))]
+        return prods, stats, BinanceRest(ep)
+    if spec.name == "robinhood":
+        p = RobinhoodQuoteProducer(SPOT, RobinhoodAuth.from_env(), sink, clock, stats[SPOT], symbol=symbol or spec.symbol)
+        return [p], stats, StreamBookRest({})
+    raise ValueError(spec.name)
+
+
+def feed_spec(feed: str, ws_url: Optional[str] = None) -> FeedSpec:
+    import dataclasses
+
+    spec = FEEDS[feed]
+    return dataclasses.replace(spec, ws_url=ws_url, rest_ticker="") if ws_url else spec
+
+
+def build_live(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig):
+    spec = feed_spec(a.feed, getattr(a, "ws_url", None))
     clock = Clock()
-    ep = BinanceEndpoints(symbol=a.symbol)
+    ecfg, mismatch = adapt_engine_config(model.engine_cfg, spec)
     quotes = DiffusionProxyQuotes() if a.proxy_quotes else NoQuotes()
-    eng = LiveEngine(model, lcfg, clock, quotes, DecisionConfig(edge_threshold=a.edge), Recorder(lcfg.out_dir))
-    producers = []
-    for venue, url in ((SPOT, ep.spot_ws), (PERP, ep.perp_ws)):
-        st = FeedStats(venue)
-        eng.feed_stats[venue] = st
-        producers.append(BinanceWSProducer(venue, ep.fmt(url), eng.enqueue, clock, st))
-    return eng, producers, BinanceRest(ep)
+    source = {"kind": "live", "feed": spec.name, "label": spec.label, "symbol": a.symbol or spec.symbol, "url": spec.ws_url}
+    eng = LiveEngine(model, lcfg, clock, quotes, DecisionConfig(edge_threshold=a.edge), Recorder(lcfg.out_dir),
+                     engine_cfg=ecfg, source=source, model_feed_mismatch=mismatch)
+    producers, stats, rest = make_producers(spec, eng.enqueue, clock, a.symbol)
+    eng.feed_stats = stats
+    return eng, producers, rest
+
+
+#: backwards-compatible name
+def build_binance(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig):
+    a.feed = "binance"
+    return build_live(model, a, lcfg)
+
+
+# --------------------------------------------------------------------------
+# --check-live: is the real feed reachable, and what does it say right now?
+# --------------------------------------------------------------------------
+
+
+async def check_live(feed: str, seconds: float = 5.0, symbol: Optional[str] = None, ws_url: Optional[str] = None) -> int:
+    """Connect to the real exchange for ``seconds``, then print the live price,
+    message latency and the source. Exit code 0 only if real prices arrived."""
+    from .state_engine import MarketState, preset_config
+
+    spec = feed_spec(feed, ws_url)
+    clock = Clock()
+    msgs: List[RawMsg] = []
+    producers, stats, _ = make_producers(spec, msgs.append, clock, symbol)
+    print(f"connecting to {spec.label} at {spec.ws_url} for {seconds:g}s  (not the simulator) ...", flush=True)
+    stop = asyncio.Event()
+    t0 = time.monotonic()
+    tasks = [asyncio.create_task(p.run(stop)) for p in producers]
+    first_ms = None
+    while time.monotonic() - t0 < seconds:
+        await asyncio.sleep(0.05)
+        if first_ms is None and msgs:
+            first_ms = (time.monotonic() - t0) * 1e3
+    stop.set()
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+
+    cfg, _ = adapt_engine_config(preset_config("coinbase" if spec.venues == (SPOT,) else "binance").to_dict(), spec)
+    st = MarketState(cfg)
+    lat, n_trades, last_trade_exch = [], 0, 0
+    for m in msgs:
+        if m.stream == "control":
+            continue  # the 'disconnect' we cause by closing the test socket
+        try:
+            evs = normalize_raw(m)
+        except Exception:  # noqa: BLE001
+            continue
+        for ev in evs:
+            if getattr(ev, "venue", SPOT) not in st.venues:
+                continue
+            st.on_event(ev)
+            if ev.venue == SPOT and getattr(ev, "exch_ts", 0) > 0 and type(ev).__name__ in ("Trade", "BookDelta", "BBO", "BookSnapshot"):
+                lat.append((ev.ts - ev.exch_ts) / 1e6)
+            if type(ev).__name__ == "Trade" and ev.venue == SPOT:
+                n_trades += 1
+                last_trade_exch = ev.exch_ts
+    v = st.venues[SPOT]
+    for k, fs in stats.items():
+        print(f"  {k:<4} connected_once={fs.connects > 0} msgs={fs.msgs} errors={fs.errors} {('last_error=' + fs.last_error) if fs.last_error else ''}")
+    ok = v.mid > 0 or v.last_trade_px == v.last_trade_px
+    if not ok:
+        print("FAILED: no prices received. Check your internet connection / firewall, or try another --feed.")
+        return 1
+    print(f"source        : LIVE {spec.label}  ({spec.ws_url})  -- simulator: NO")
+    if v.last_trade_px == v.last_trade_px:
+        print(f"last trade    : ${v.last_trade_px:,.2f}  at {fmt_ts(last_trade_exch)} UTC  ({n_trades} trades in {seconds:g}s)")
+    if v.mid > 0:
+        print(f"best bid/ask  : ${v.bid:,.2f} / ${v.ask:,.2f}   mid ${v.mid:,.2f}   spread {(v.ask - v.bid) / v.mid * 1e4:.2f} bps")
+    if first_ms is not None:
+        print(f"first message : {first_ms:.0f} ms after connecting")
+    if lat:
+        a = np.array(lat)
+        print(f"latency       : exchange timestamp -> received here: median {np.median(a):.0f} ms, p90 {np.percentile(a, 90):.0f} ms "
+              f"({len(a)} msgs; includes any offset between your clock and the exchange's)")
+    if spec.rest_ticker:
+        try:
+            import json
+
+            j = json.loads(await fetch_text(spec.rest_ticker, timeout=5.0))
+            px = float(j.get("price") or j.get("last"))
+            print(f"REST check    : {spec.rest_ticker} says ${px:,.2f}")
+        except Exception as e:  # noqa: BLE001
+            print(f"REST check    : skipped ({type(e).__name__})")
+    return 0
+
+
+def default_model_path(feed: str, sim: bool) -> str:
+    """Spot-only feeds prefer a spot-only model when one has been trained."""
+    if not sim and FEEDS[feed].venues == (SPOT,) and os.path.exists("artifacts_spot/model.pkl"):
+        return "artifacts_spot/model.pkl"
+    return "artifacts/model.pkl"
 
 
 def main(argv=None) -> None:
     ap = argparse.ArgumentParser(description="Live paper-only scorer for P(S_T >= K) on 15m BTC windows")
-    ap.add_argument("--model", default="artifacts/model.pkl")
+    ap.add_argument("--model", default=None, help="default: artifacts_spot/model.pkl for spot-only feeds if present, else artifacts/model.pkl")
+    ap.add_argument("--feed", default="coinbase", choices=sorted(FEEDS), help="real-time source (default: coinbase, public, no key)")
+    ap.add_argument("--check-live", action="store_true", help="connect to the real feed for a few seconds, print the live price and latency, exit")
+    ap.add_argument("--check-seconds", type=float, default=5.0)
+    ap.add_argument("--ws-url", default=None, help="override the WebSocket URL of --feed coinbase|bitstamp (testing against a local server)")
     ap.add_argument("--out", default="live_out")
     ap.add_argument("--duration", type=float, default=None, help="wall-clock seconds to run")
     ap.add_argument("--cadence", type=float, default=1.0)
@@ -466,29 +659,38 @@ def main(argv=None) -> None:
     ap.add_argument("--web-port", type=int, default=8765, help="web dashboard port (0 disables)")
     ap.add_argument("--web-host", default="127.0.0.1")
     ap.add_argument("--report", default="artifacts/report.json", help="research report shown in the web dashboard")
-    ap.add_argument("--sim", action="store_true", help="simulated Binance-format exchange (offline)")
+    ap.add_argument("--sim", action="store_true", help="SIMULATOR: synthetic prices (around 60,000), offline; not real BTC")
     ap.add_argument("--sim-speed", type=float, default=30.0)
     ap.add_argument("--sim-days", type=float, default=0.25)
     ap.add_argument("--gap-prob", type=float, default=0.0005, help="sim: probability of dropping a depth diff")
     ap.add_argument("--seed", type=int, default=99)
-    ap.add_argument("--symbol", default="BTCUSDT")
+    ap.add_argument("--symbol", default=None, help="override the feed's symbol (BTC-USD / btcusd / BTCUSDT)")
     ap.add_argument("--proxy-quotes", action="store_true", help="live: use the diffusion proxy as p_mkt (demo only)")
     a = ap.parse_args(argv)
+    if a.check_live:
+        sys.exit(asyncio.run(check_live(a.feed, a.check_seconds, a.symbol, a.ws_url)))
+    a.model = a.model or default_model_path(a.feed, a.sim)
     model = ProbabilityModel.load(a.model)
     lcfg = LiveConfig(cadence_s=a.cadence, dashboard=not a.no_dashboard, out_dir=a.out)
     os.makedirs(a.out, exist_ok=True)
 
     async def _run():
         if a.sim:
+            print("SIMULATOR: synthetic prices (start near 60,000), not the real BTC price. Drop --sim for live data.")
             eng, prods, rest = build_sim(model, a, lcfg)
         else:
-            vb = model.engine_cfg["venues"][SPOT]["vpin_bucket_volume"]
-            print(f"note: model engine config (VPIN bucket {vb}) is used as-is for parity; retrain on recorded Binance data before trusting live probabilities")
-            eng, prods, rest = build_binance(model, a, lcfg)
+            eng, prods, rest = build_live(model, a, lcfg)
+            print(f"source: {eng.source_label()} ({a.ws_url or FEEDS[a.feed].ws_url})  model: {a.model}")
+            if eng.model_feed_mismatch:
+                print("note: this model was trained with a Binance perp venue that this feed does not have. Its LightGBM\n"
+                      "      inputs would be missing, so the bot shows the formula probability and stays in SAFE MODE.\n"
+                      "      Train a spot-only model once (about 5 min), then restart:\n"
+                      "        python -m btc15m.validation_ev --preset synthetic_spot --out artifacts_spot")
+            print("note: the model was trained on synthetic data; treat live probabilities as research output, paper only.")
         if a.web_port:
             from .web_dashboard import DashboardServer
 
-            eng.web = DashboardServer(eng.public_state, a.web_host, a.web_port, a.report)
+            eng.web = DashboardServer(eng.public_state, a.web_host, a.web_port, a.report, tick_provider=eng.tick)
         await eng.run(prods, rest, a.duration)
         if not lcfg.dashboard:
             print(eng.render())

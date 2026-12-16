@@ -38,6 +38,14 @@ header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
 header h1 { font-size: 16px; margin: 0; font-weight: 650; }
 .badge { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); color: var(--ink-2); white-space: nowrap; }
 .badge.paper { color: var(--ink); font-weight: 600; }
+.source { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; letter-spacing: .02em;
+  padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--wash); white-space: nowrap; }
+.tickage { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.banner { display: flex; gap: 8px; align-items: flex-start; border: 1px solid var(--border); border-left: 3px solid var(--warning);
+  background: var(--surface-1); border-radius: 8px; padding: 10px 12px; font-size: 13px; margin-bottom: 12px; }
+.banner.critical { border-left-color: var(--critical); }
+.banner svg { flex: none; margin-top: 1px; }
+.tile .value.waiting, .tile.hero .value.waiting { font-size: 15px; font-weight: 700; letter-spacing: .02em; color: var(--ink-2); margin: 10px 0 6px; }
 .spacer { flex: 1; }
 .tabs { display: flex; gap: 4px; }
 .tabs button, .seg button, .theme-btn { font: inherit; color: var(--ink-2); background: none;
@@ -103,7 +111,8 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
 <header>
   <h1>btc15m</h1>
   <span class="badge paper">Paper only</span>
-  <span class="badge" id="mode-badge">connecting…</span>
+  <span class="source" id="src" title="Where the prices come from">connecting…</span>
+  <span class="tickage" id="tickage"></span>
   <span class="badge" id="clock">—</span>
   <span class="status" id="conn"></span>
   <span class="spacer"></span>
@@ -115,6 +124,7 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
 </header>
 
 <main>
+<div id="banners"></div>
 <section id="tab-live">
   <div class="grid tiles">
     <div class="card tile hero">
@@ -224,7 +234,7 @@ const ICON = {
 const status = (kind, text) => `<span class="status">${ICON[kind]}<span>${esc(text)}</span></span>`;
 
 const REASONS = {
-  warming_up: "Warming up (needs 15 min of data)", stale_spot: "Spot feed stale", stale_perp: "Perp feed stale",
+  warming_up: "Warming up (needs 15 min of data)", model_feed_mismatch: "Model needs perp data this feed lacks", stale_spot: "Spot feed stale", stale_perp: "Perp feed stale",
   clock_skew_spot: "Spot clock skew", clock_skew_perp: "Perp clock skew", book_resync: "Order book resyncing",
   data_loss: "Recent data loss", disconnected_spot: "Spot disconnected", disconnected_perp: "Perp disconnected",
   nan_features: "Too many missing inputs", latency_budget: "Scoring too slow", score_lag: "Scoring behind",
@@ -313,21 +323,80 @@ function table(host, cols, rows) {
 }
 
 // ---------- live tab ----------
-let state = null, range = "window", lastMsg = 0;
+let state = null, range = "window", lastMsg = 0, tick = null;
+const WAITING = "WAITING FOR LIVE FEED";
+
+// What the page may claim about the prices it shows. Never shows a number
+// before real ticks arrive; the simulator is always labelled as such.
+function feedPhase(s) {
+  const src = s.source || {};
+  const c = s.current || {};
+  const t = s.tick || {};
+  if (s.mode === "offline") return { kind: "offline", src };
+  if (src.kind === "sim") return { kind: "sim", src };
+  if (!t.msgs || !fin(c.S)) return { kind: "waiting", src };
+  if (fin(t.age_ms) && t.age_ms > 5000) return { kind: "stale", src };
+  return { kind: "live", src };
+}
+
+function renderSource(s) {
+  const ph = feedPhase(s), src = ph.src;
+  const label = src.display || (src.kind === "sim" ? "SIMULATOR" : "LIVE: " + (src.label || "?"));
+  let html;
+  if (ph.kind === "sim") html = status("warning", `SIMULATOR${s.speed > 1 ? " ×" + s.speed : ""}`);
+  else if (ph.kind === "offline") html = status("warning", `OFFLINE LOGS · ${label}`);
+  else if (ph.kind === "waiting") html = status("critical", `${WAITING} · ${src.label || ""}`);
+  else if (ph.kind === "stale") html = status("critical", `STALE · ${label}`);
+  else html = status("good", label);
+  $("src").innerHTML = html;
+  const b = [];
+  if (ph.kind === "sim") b.push(["warning", `<b>SIMULATOR.</b> ${esc(src.note || "Synthetic prices: the generator starts near 60,000. This is not the real BTC price.")} Run without <code>--sim</code> for real-time Coinbase BTC-USD.`]);
+  if (ph.kind === "offline" && src.kind === "sim") b.push(["warning", "<b>These saved logs came from the SIMULATOR</b> (synthetic prices, not real BTC)."]);
+  if (ph.kind === "waiting") {
+    const v = ((s.health || {}).venues || []).find((x) => x.name === "spot") || {};
+    b.push(["critical", `<b>${WAITING} / SAFE MODE.</b> No real ticks from ${esc(src.label || "the exchange")} yet, so no price or probability is shown.` +
+      (v.last_error ? ` Last error: <code>${esc(v.last_error)}</code>` : " Connecting…")]);
+  }
+  if (ph.kind === "stale") b.push(["critical", `<b>Feed stale:</b> no message from ${esc(src.label || "the exchange")} for ${(s.tick.age_ms / 1000).toFixed(1)} s. Safe mode until it recovers.`]);
+  if (s.model_feed_mismatch) b.push(["warning", "<b>Model / feed mismatch.</b> This model was trained with a Binance perp venue this feed does not have, so the headline uses the simple formula and the bot stays in safe mode. Train a spot-only model: <code>python -m btc15m.validation_ev --preset synthetic_spot --out artifacts_spot</code>, then restart."]);
+  $("banners").innerHTML = b.map(([k, h]) => `<div class="banner ${k === "critical" ? "critical" : ""}">${ICON[k]}<div>${h}</div></div>`).join("");
+  return ph;
+}
+
+function setWaiting(id, noteId, note) { const e = $(id); e.textContent = WAITING; e.classList.add("waiting"); if (noteId) $(noteId).textContent = note; }
+function setValue(id, text) { const e = $(id); e.textContent = text; e.classList.remove("waiting"); }
+
+function renderTick() { // every ~200 ms: the latest real price, not the 1 s scoring grid
+  const s = state; if (!s || !tick) return;
+  const ph = feedPhase(Object.assign({}, s, { tick }));
+  $("tickage").textContent = (ph.kind === "live" || ph.kind === "stale") && fin(tick.age_ms)
+    ? `last tick ${tick.age_ms < 1000 ? tick.age_ms.toFixed(0) + " ms" : (tick.age_ms / 1000).toFixed(1) + " s"} ago` : "";
+  if (ph.kind !== "live") return;
+  const px = fin(tick.mid) ? tick.mid : tick.last_trade;
+  if (fin(px)) setValue("t-price", "$" + num(px, 2));
+}
 
 function renderLive() {
   const s = state; if (!s) return;
   const c = s.current || {};
-  $("mode-badge").textContent = s.mode === "offline" ? "Offline: saved logs" : (s.speed > 1 ? `Simulation ×${s.speed}` : "Live");
+  const ph = renderSource(s);
   $("clock").textContent = utc(s.now) + " UTC";
+  const noData = ph.kind === "waiting";
   // tiles
-  $("t-pcal").textContent = pct(c.p_cal);
   const mkt = fin(c.mkt_bid) && fin(c.mkt_ask) ? `market ${pct(c.mkt_bid, 0)}–${pct(c.mkt_ask, 0)}` : "no market quote";
-  $("t-pcal-note").textContent = `simple formula ${pct(c.p_base)} · ${mkt}`;
+  const warming = fin(c.is_warmed_up) && c.is_warmed_up < 1;
+  if (noData) setWaiting("t-pcal", "t-pcal-note", "SAFE MODE: no real ticks yet");
+  else if (warming) { const e = $("t-pcal"); e.textContent = "SAFE MODE"; e.classList.add("waiting");
+    const need = s.warmup_needed || 180, have = Math.min(c.n_rv || 0, need);
+    $("t-pcal-note").textContent = `warming up on real data: ${have}/${need} price samples (~${Math.ceil((need - have) * 5 / 60)} min left)`; }
+  else if (s.model_feed_mismatch) { setValue("t-pcal", pct(c.p_base)); $("t-pcal-note").textContent = `simple formula (model not compatible with this feed) · ${mkt}`; }
+  else { setValue("t-pcal", pct(c.p_cal)); $("t-pcal-note").textContent = `simple formula ${pct(c.p_base)} · ${mkt}`; }
   if (fin(c.tau_s)) { const t = Math.max(0, c.tau_s); $("t-tau").textContent = `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
     $("t-tau-note").textContent = `settles at ${utc(c.window_end, false)} UTC`; $("t-tau-bar").style.width = ((900 - t) / 900 * 100).toFixed(1) + "%"; }
-  $("t-price").textContent = fin(c.S) ? "$" + num(c.S, 2) : "—";
-  if (fin(c.S) && fin(c.K)) { const bps = Math.log(c.S / c.K) * 1e4;
+  if (noData) setWaiting("t-price", null);
+  else setValue("t-price", fin(c.S) ? "$" + num(c.S, 2) : "—");
+  if (noData) $("t-price-note").textContent = `connecting to ${(ph.src && ph.src.label) || "the exchange"}…`;
+  else if (fin(c.S) && fin(c.K)) { const bps = Math.log(c.S / c.K) * 1e4;
     $("t-price-note").innerHTML = `strike $${num(c.K, 2)} · <span class="${bps >= 0 ? "good-t" : "bad-t"}">${bps >= 0 ? "+" : ""}${bps.toFixed(1)} bps</span> ${bps >= 0 ? "above" : "below"}`; }
   else $("t-price-note").textContent = "strike not set yet (waits for the first trade of the window)";
   $("t-action").textContent = ACTION[c.action] || "—";
@@ -335,7 +404,7 @@ function renderLive() {
   $("t-action-note").textContent = (c.action && c.action !== "abstain" ? `stake ${pct(c.frac, 2)} of bankroll` : (WHY[c.reason] || c.reason || "—")) + edgeTxt;
   const reasons = c.safe_reasons || [];
   if (s.mode === "offline") $("t-status").innerHTML = status("warning", "Bot not running");
-  else if (!c.ts) $("t-status").innerHTML = status("warning", "Waiting for data");
+  else if (noData || !c.ts) $("t-status").innerHTML = status("critical", "WAITING FOR LIVE FEED / SAFE MODE");
   else $("t-status").innerHTML = reasons.length ? status("warning", "Safe mode: not trading") : status("good", "All checks passing");
   $("t-reasons").innerHTML = reasons.map((r) => `<span class="chip">${esc(REASONS[r] || r)}</span>`).join("");
   $("t-bank").textContent = fin(c.bankroll) ? "$" + num(c.bankroll, 2) : "—";
@@ -348,10 +417,11 @@ function renderLive() {
   const wid = c.window_id;
   const hist = range === "window" ? H.filter((h) => h.window_id === wid) : H;
   // insert gaps at window boundaries so lines don't join across windows
-  const pts = (key) => { const out = []; let pw = null; for (const h of hist) { if (pw !== null && h.window_id !== pw) out.push([h.ts - 1, null]); out.push([h.ts, h[key]]); pw = h.window_id; } return out; };
+  // probabilities are plotted only once the engine is warmed up on real data
+  const pts = (key) => { const out = []; let pw = null; for (const h of hist) { if (pw !== null && h.window_id !== pw) out.push([h.ts - 1, null]); out.push([h.ts, h.warm === 0 ? null : h[key]]); pw = h.window_id; } return out; };
   const C1 = cssVar("--series-1"), C2 = cssVar("--series-2"), C3 = cssVar("--series-3");
   const ps = [
-    { name: "Model (calibrated)", color: C1, points: pts("p_cal"), label: (v) => "Model " + pct(v, 0) },
+    ...(s.model_feed_mismatch ? [] : [{ name: "Model (calibrated)", color: C1, points: pts("p_cal"), label: (v) => "Model " + pct(v, 0) }]),
     { name: "Simple formula", color: C2, points: pts("p_base"), label: (v) => "Formula " + pct(v, 0) },
     { name: "Market quote (mid)", color: C3, points: pts("p_mkt"), dash: "5 3", label: (v) => "Market " + pct(v, 0) },
   ];
@@ -359,7 +429,7 @@ function renderLive() {
   const xd = range === "window" && fin(wid) ? [wid * 900 * NS, (wid + 1) * 900 * NS] : null;
   lineChart($("prob-chart"), { series: ps, xDomain: xd, yDomain: [0, 1], refs: [{ y: 0.5 }],
     yFmt: (v, tip) => tip ? pct(v, 1) : (v * 100).toFixed(0) + "%", xFmt: (x, tip) => utc(x, tip || range === "window"),
-    empty: c.ts ? "Waiting for the model to warm up" : "Waiting for data" });
+    empty: noData ? WAITING : (c.ts ? "SAFE MODE: warming up on real data (about 15 min)" : "Waiting for data") });
   $("prob-sub").textContent = range === "window" ? `Window ending ${utc(c.window_end, false)} UTC` : "Last hour (lines break at each settlement)";
   table($("prob-table"), [{ h: "Time (UTC)", f: (r) => utc(r.ts) }, { h: "Model", num: 1, f: (r) => pct(r.p_cal) }, { h: "Formula", num: 1, f: (r) => pct(r.p_base) }, { h: "Market mid", num: 1, f: (r) => pct(r.p_mkt) }, { h: "Action", f: (r) => esc(ACTION[r.action] || "") }],
     hist.slice(-30).reverse());
@@ -473,11 +543,13 @@ function renderResearch() {
 
 // ---------- wiring ----------
 function setConn(ok) { $("conn").innerHTML = ok ? status("good", "Connected") : status("critical", "No connection to bot"); }
-function onState(s) { state = s; lastMsg = Date.now(); setConn(true); if (!$("tab-live").classList.contains("hidden")) renderLive(); }
+function onState(s) { state = s; tick = s.tick || tick; lastMsg = Date.now(); setConn(true);
+  if (!$("tab-live").classList.contains("hidden")) { renderLive(); renderTick(); } else renderSource(s); }
 function connect() {
   if (window.EventSource) {
     const es = new EventSource("/api/stream");
     es.onmessage = (e) => { try { onState(JSON.parse(e.data)); } catch (_) {} };
+    es.addEventListener("tick", (e) => { try { tick = JSON.parse(e.data); lastMsg = Date.now(); renderTick(); } catch (_) {} });
     es.onerror = () => setConn(false);
   }
   setInterval(() => { // polling fallback + staleness watchdog

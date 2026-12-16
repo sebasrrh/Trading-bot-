@@ -30,4 +30,5 @@ test-results/
 __pycache__/
 .pytest_cache/
 quant/artifacts/
+quant/artifacts_spot/
 quant/live_out/

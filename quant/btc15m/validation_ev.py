@@ -389,7 +389,7 @@ def run_research(a: argparse.Namespace) -> dict:
     tape = None
     if a.dataset:
         df = pd.read_parquet(a.dataset)
-        cfg = preset_config("synthetic" if "regime" in df else a.preset)
+        cfg = preset_config(("synthetic_spot" if a.preset == "synthetic_spot" else "synthetic") if "regime" in df else a.preset)
         print(f"loaded dataset {a.dataset}")
     elif a.recorded:
         cfg = preset_config(a.preset)
@@ -398,7 +398,10 @@ def run_research(a: argparse.Namespace) -> dict:
         df = build_dataset(snaps, settles)
     else:
         print(f"== synthetic market: {a.days:g} days, seed {a.seed} ==")
-        df, tape, cfg = make_synthetic_dataset(a.days, a.seed, a.cadence)
+        syn = "synthetic_spot" if a.preset == "synthetic_spot" else "synthetic"
+        if syn == "synthetic_spot":
+            print("   spot venue only (for Coinbase / Bitstamp live feeds)")
+        df, tape, cfg = make_synthetic_dataset(a.days, a.seed, a.cadence, preset=syn)
     engine_cfg = cfg.to_dict()
     if not a.dataset:
         df.to_parquet(os.path.join(a.out, "dataset.parquet"))
@@ -495,7 +498,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--edge", type=float, default=0.03)
     ap.add_argument("--recorded", help="recorder root to replay instead of synthetic data")
     ap.add_argument("--dataset", help="reuse a dataset.parquet from an earlier run")
-    ap.add_argument("--preset", default="binance")
+    ap.add_argument("--preset", default="binance",
+                    help="synthetic run: 'synthetic_spot' trains a spot-only model (Coinbase/Bitstamp); "
+                         "--recorded: binance | coinbase | bitstamp | path/to/run_info.json")
     ap.add_argument("--out", default="artifacts")
     run_research(ap.parse_args(argv))
 

@@ -73,7 +73,9 @@ class VenueConfig:
     name: str
     #: where top-of-book comes from: 'book' (local L2) or 'bbo' (bookTicker)
     tob_source: str
-    #: 'spot' / 'futures' diff-depth sync rules, or None (partial snapshots / no L2)
+    #: 'spot' / 'futures' Binance diff-depth sync rules (U/u/pu ids), 'stream'
+    #: (the WebSocket itself sends a full snapshot, then ordered updates with no
+    #: ids: Coinbase level2_batch, Bitstamp order_book), or None (no L2)
     depth_mode: Optional[str]
     vpin_bucket_volume: float
     book_levels: int = 10
@@ -134,9 +136,26 @@ def preset_config(name: str = "synthetic") -> EngineConfig:
             SPOT: VenueConfig(SPOT, "book", "spot", vpin_bucket_volume=25.0),
             PERP: VenueConfig(PERP, "bbo", None, vpin_bucket_volume=150.0),
         }
+    elif name in SPOT_ONLY_PRESETS:
+        # one spot venue, no perp: cross-venue features (basis, lead-lag,
+        # funding, OI) are NaN and the settlement venue is also the "lead".
+        depth = "stream" if name in ("coinbase", "bitstamp") else "spot"
+        vb = 5.0 if name == "synthetic_spot" else 2.0
+        return EngineConfig(venues={SPOT: VenueConfig(SPOT, "book", depth, vpin_bucket_volume=vb)}, lead_venue=SPOT)
+    elif name.endswith(".json"):
+        # a live run's run_info.json: replay recorded data with the exact
+        # engine config the live engine used (parity)
+        import json
+
+        with open(name) as f:
+            return EngineConfig.from_dict(json.load(f)["engine_cfg"])
     else:
         raise ValueError(name)
     return EngineConfig(venues=venues)
+
+
+#: presets with only a spot venue (public USD exchanges have no perp)
+SPOT_ONLY_PRESETS = ("synthetic_spot", "coinbase", "bitstamp")
 
 
 # --------------------------------------------------------------------------
@@ -230,7 +249,7 @@ class DepthSynchronizer:
     """
 
     def __init__(self, mode: str, buffer_max: int = 5000) -> None:
-        assert mode in ("spot", "futures")
+        assert mode in ("spot", "futures", "stream")
         self.mode = mode
         self.live = False
         self.needs_snapshot = True
@@ -247,6 +266,11 @@ class DepthSynchronizer:
 
     def on_delta(self, d: BookDelta) -> Tuple[List[BookDelta], bool]:
         """Returns (deltas to apply now, gap_detected)."""
+        if self.mode == "stream":
+            # ordered by the socket; no ids to check. Before a snapshot there
+            # is nothing to apply the update to, and the feed's next snapshot
+            # (sent by the exchange on (re)subscribe) supersedes it anyway.
+            return ([d], False) if self.live else ([], False)
         if not self.live:
             self.buffer.append(d)
             return [], False
@@ -263,6 +287,12 @@ class DepthSynchronizer:
 
     def on_snapshot(self, last_update_id: int) -> Tuple[List[BookDelta], bool]:
         """Returns (buffered deltas to apply after loading the snapshot, ok)."""
+        if self.mode == "stream":
+            if not self.live:
+                self.resyncs += 1
+            self.live = True
+            self.needs_snapshot = False
+            return [], True
         L = last_update_id
         out: List[BookDelta] = []
         first = True
@@ -317,7 +347,7 @@ class VenueState:
         self.cfg = vc
         self.name = vc.name
         self.book = L2Book(vc.max_book_levels)
-        self.sync = DepthSynchronizer(vc.depth_mode) if vc.depth_mode in ("spot", "futures") else None
+        self.sync = DepthSynchronizer(vc.depth_mode) if vc.depth_mode in ("spot", "futures", "stream") else None
         self.book_ok = False
         self.bid = self.ask = self.bq = self.aq = NAN
         self.tob_ts = 0
@@ -655,6 +685,9 @@ class MarketState:
 
     # ---- ingestion -----------------------------------------------------
     def on_event(self, ev) -> None:
+        v = getattr(ev, "venue", None)
+        if v is not None and v not in self.venues and not isinstance(ev, ImpliedVol):
+            return  # e.g. perp events with a spot-only config (same live and replay)
         ts = ev.ts
         if ts < self.last_ts:
             self.n_nonmono += 1
@@ -733,6 +766,8 @@ class MarketState:
 
     # ---- helpers -------------------------------------------------------
     def basis_bps(self) -> float:
+        if self.lead is self.settle:
+            return NAN
         s, f = self.settle.mid, self.lead.mid
         if s > 0 and f > 0:
             return (f / s - 1.0) * 1e4
@@ -791,7 +826,7 @@ class MarketState:
         rl, rs = self.ll_ret[cfg.lead_venue], self.ll_ret[cfg.settlement_venue]
         for h in cfg.leadlag_horizons_s:
             a, c = rl.last(h), rs.last(h)
-            if len(a) == h and len(c) == h:
+            if len(a) == h and len(c) == h and self.lead is not self.settle:
                 out[f"leadlag_{h}"] = float(a.sum() - c.sum()) * 1e4
             else:
                 out[f"leadlag_{h}"] = NAN

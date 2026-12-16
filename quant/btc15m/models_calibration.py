@@ -32,6 +32,8 @@ from dataclasses import asdict, dataclass, field
 from typing import Dict, List, Mapping, Optional, Sequence
 
 import lightgbm as lgb
+import warnings
+
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize, minimize_scalar
@@ -421,8 +423,10 @@ class LinearOffsetLogit:
         return np.clip(Z, -5, 5)
 
     def fit(self, X: np.ndarray, y: np.ndarray, offset: np.ndarray) -> "LinearOffsetLogit":
-        self.mu = np.nanmean(X, 0)
-        sd = np.nanstd(X, 0)
+        with np.errstate(all="ignore"), warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN columns (e.g. perp inputs on a spot-only config)
+            self.mu = np.nanmean(X, 0)
+            sd = np.nanstd(X, 0)
         self.mu = np.nan_to_num(self.mu)
         self.sd = np.where(np.isfinite(sd) & (sd > 1e-12), sd, 1.0)
         Z = self._std(X)

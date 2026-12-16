@@ -19,12 +19,12 @@ quant/
     data_pipeline.py      synthetic regime generator, replay, labelled dataset
     models_calibration.py HAR-RV-CJ, Stoikov micro-price, LightGBM residual, calibrators
     validation_ev.py      purged walk-forward CV, scoring rules, EV / Kelly backtest
-    live_feed.py          Binance WS producers, REST resync, normalisers, simulated exchange
+    live_feed.py          Coinbase / Bitstamp / Binance WS, Robinhood REST, normalisers, simulated exchange
     recorder.py           async gzip/JSONL/Parquet capture + exact-order readers
     live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
-  tests/                  24 tests incl. live == replay bit-exact parity
+  tests/                  33 tests incl. live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -39,17 +39,48 @@ Research run: 8 synthetic days, purged walk-forward CV, scoring, backtest, and a
 python -m btc15m.validation_ev --out artifacts
 ```
 
-Live engine against the simulated Binance-format exchange (offline, 40× speed):
+Check that the real-time feed works (connects for 5 s to Coinbase's public WebSocket and prints the live BTC-USD price, latency and source):
 
 ```bash
-python -m btc15m.live_scorer --model artifacts/model.pkl --sim --sim-speed 40 --duration 120
+python -m btc15m.live_scorer --check-live
 ```
 
-Live engine against Binance spot + USDS-M perp (needs network access to the Binance hosts):
+Run the bot on real-time BTC-USD (Coinbase, public, no API key; web dashboard on <http://127.0.0.1:8765/>):
 
 ```bash
-python -m btc15m.live_scorer --model artifacts/model.pkl --out live_out
+python -m btc15m.live_scorer
 ```
+
+Train a spot-only model once for Coinbase / Bitstamp. The default model also uses Binance perp inputs, which these feeds don't have, so without this the bot shows the simple formula and stays in safe mode. Takes about 5 minutes; the live engine then picks up `artifacts_spot/model.pkl` by itself.
+
+```bash
+python -m btc15m.validation_ev --preset synthetic_spot --out artifacts_spot
+```
+
+Run against the SIMULATOR instead (synthetic prices that start near 60,000; not the real BTC price):
+
+```bash
+python -m btc15m.live_scorer --sim --sim-speed 40 --duration 120
+```
+
+### Real-time feeds (`--feed`)
+
+| `--feed` | Source | Needs | Gives |
+|---|---|---|---|
+| `coinbase` (default) | `wss://ws-feed.exchange.coinbase.com`: `matches` + `level2_batch` | nothing | every trade + full L2 book |
+| `bitstamp` | `wss://ws.bitstamp.net`: `live_trades_btcusd` + `order_book_btcusd` | nothing | every trade + top-100 book |
+| `binance` | Binance spot + USDS-M perp | a region Binance serves (HTTP 451 in the US) | spot + perp, funding, OI |
+| `robinhood` | Robinhood Crypto Trading API best bid/ask, polled every 1 s | `ROBINHOOD_API_KEY`, `ROBINHOOD_PRIVATE_KEY`, `pip install cryptography` | quotes only: no trades, so no strike or settlement |
+
+Every feed goes through the same path: raw frames are recorded as received, and one parser, `live_feed.normalize_raw`, turns them into the same `Trade` / `BookSnapshot` / `BookDelta` events, both live and in replay. For Coinbase and Bitstamp the book snapshot comes on the socket itself, so the book sync runs in `stream` mode: a disconnect or data loss invalidates the book until the exchange sends a fresh snapshot after re-subscribing. `tests/test_feeds.py` checks live == replay bit for bit with Coinbase-format messages and forced re-subscribes.
+
+Each run writes `live_out/run_info.json` with the source and the exact engine config. Retrain from a recording with that config:
+
+```bash
+python -m btc15m.validation_ev --recorded live_out --preset live_out/run_info.json --out artifacts_live
+```
+
+The dashboard header always names the source: `LIVE: COINBASE BTC-USD`, `LIVE: BITSTAMP BTC-USD`, `SIMULATOR`, or `OFFLINE LOGS`. Until real ticks arrive it shows `WAITING FOR LIVE FEED / SAFE MODE` and no price or probability. While the engine warms up (about 15 minutes of real data) the probability reads `SAFE MODE`. The price tile updates on every tick, sent every 200 ms over the event stream.
 
 ### Web dashboard
 
@@ -66,10 +97,10 @@ To look at saved logs when the bot is not running:
 python -m btc15m.web_dashboard --live-dir live_out --report artifacts/report.json
 ```
 
-Retrain from what the live engine recorded:
+Retrain from what the live engine recorded (the run's own engine config):
 
 ```bash
-python -m btc15m.validation_ev --recorded live_out --preset binance --out artifacts_live
+python -m btc15m.validation_ev --recorded live_out --preset live_out/run_info.json --out artifacts_live
 ```
 
 Tests:

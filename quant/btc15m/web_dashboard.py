@@ -4,7 +4,8 @@ A tiny asyncio HTTP server that serves one self-contained page
 (``dashboard.html``) plus three JSON endpoints:
 
     GET /api/state    current state (live engine, or the latest logs offline)
-    GET /api/stream   the same state pushed once a second (Server-Sent Events)
+    GET /api/stream   Server-Sent Events: the full state once a second, plus a
+                      light ``event: tick`` (latest price / book) every 200 ms
     GET /api/report   the research report (artifacts/report.json)
 
 Two ways to run it:
@@ -53,8 +54,11 @@ def clean(o):
 
 class DashboardServer:
     def __init__(self, provider: Callable[[], dict], host: str = "127.0.0.1", port: int = 8765,
-                 report_path: Optional[str] = None, push_every_s: float = 1.0) -> None:
+                 report_path: Optional[str] = None, push_every_s: float = 1.0,
+                 tick_provider: Optional[Callable[[], dict]] = None, tick_every_s: float = 0.2) -> None:
         self.provider = provider
+        self.tick_provider = tick_provider
+        self.tick_every_s = tick_every_s
         self.host, self.port = host, port
         self.report_path = report_path
         self.push_every_s = push_every_s
@@ -127,10 +131,20 @@ class DashboardServer:
         writer.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: keep-alive\r\n\r\n")
         self.clients += 1
         try:
+            last_full = -1e9
             while True:
-                writer.write(b"data: " + self._state_json() + b"\n\n")
+                t = time.monotonic()
+                if t - last_full >= self.push_every_s:
+                    writer.write(b"data: " + self._state_json() + b"\n\n")
+                    last_full = t
+                elif self.tick_provider is not None:
+                    try:
+                        tick = json.dumps(clean(self.tick_provider()), separators=(",", ":")).encode()
+                        writer.write(b"event: tick\ndata: " + tick + b"\n\n")
+                    except Exception:  # noqa: BLE001
+                        pass
                 await writer.drain()
-                await asyncio.sleep(self.push_every_s)
+                await asyncio.sleep(self.tick_every_s if self.tick_provider is not None else self.push_every_s)
         finally:
             self.clients -= 1
 
@@ -177,7 +191,16 @@ class LogProvider:
                     settled.append(json.loads(ln))
                 except json.JSONDecodeError:
                     continue
+        info = {}
+        try:
+            with open(os.path.join(self.dir, "run_info.json")) as f:
+                info = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            pass
+        src = info.get("source") or {"kind": "unknown", "label": "unknown source"}
+        disp = "SIMULATOR" if src.get("kind") == "sim" else ("LIVE: " + src["label"] if src.get("kind") == "live" else "unknown source")
         state = {"mode": "offline", "now": time.time_ns(), "speed": 1.0, "quote_source": "logs", "initial_bankroll": None,
+                 "source": dict(src, display=disp), "model_feed_mismatch": bool(info.get("model_feed_mismatch")),
                  "current": {}, "history": [], "health": {"venues": []}, "live_scores": {"n": 0}, "settled": settled[::-1],
                  "log_dir": os.path.abspath(self.dir)}
         if rows:
@@ -188,6 +211,7 @@ class LogProvider:
                 "p_linear": r.get("p_linear"),
                 "p_mkt": (0.5 * (r["mkt_bid"] + r["mkt_ask"]) if r.get("mkt_bid") is not None and r.get("mkt_ask") is not None else None),
                 "S": r.get("S"), "K": r.get("K"), "bankroll": r.get("bankroll"), "safe_mode": r.get("safe_mode"), "action": r.get("action"),
+                "warm": int((r.get("is_warmed_up") or 0) >= 1),
             } for r in rows if r["ts"] >= cut]
             cur = dict(last)
             cur["window_end"] = window_end_ns(int(last["window_id"]))
