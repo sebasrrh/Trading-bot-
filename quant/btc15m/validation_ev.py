@@ -453,6 +453,7 @@ def run_research(a: argparse.Namespace) -> dict:
 
     print("\n== reliability (p_cal) ==")
     print(reliability_table(oof["p_cal"].to_numpy(), y).to_string(index=False, float_format=lambda x: f"{x:.3f}"))
+    report["reliability"] = {m: reliability_table(oof[m].to_numpy(), y).to_dict("records") for m in ("p_base", "p_cal", "p_linear")}
 
     dcfg = DecisionConfig(edge_threshold=a.edge)
     bt = {m: backtest(oof, m, dcfg) for m in ("p_base", "p_linear", "p_cal")}

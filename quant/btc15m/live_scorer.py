@@ -142,8 +142,10 @@ class LiveEngine:
         self.last_row: Optional[dict] = None
         self.window_preds: Dict[int, List[tuple]] = {}
         self.live_scores = {"n": 0, "brier_base": 0.0, "brier_cal": 0.0, "ll_base": 0.0, "ll_cal": 0.0}
-        self.settled: Deque[dict] = deque(maxlen=8)
+        self.settled: Deque[dict] = deque(maxlen=50)
+        self.history: Deque[dict] = deque(maxlen=7200)  # compact rows for the web dashboard
         self.n_scored = 0
+        self.web = None  # optional web_dashboard.DashboardServer
         self.rest = None
         self._resync_inflight: Dict[str, bool] = {}
         self._resync_last: Dict[str, float] = {}
@@ -254,6 +256,12 @@ class LiveEngine:
         })
         self.rec.scored(row)
         self.last_row = row
+        p_mkt = 0.5 * (bid + ask) if q is not None else math.nan
+        self.history.append({
+            "ts": t, "window_id": int(snap["window_id"]), "p_base": pv.get("p_base"), "p_cal": pv.get("p_cal"),
+            "p_linear": pv.get("p_linear"), "p_mkt": p_mkt, "S": snap["S"], "K": snap["K"],
+            "bankroll": self.decision.bankroll, "safe_mode": bool(reasons), "action": dec.action,
+        })
         self.n_scored += 1
         if snap.get("is_warmed_up", 0) >= 1 and math.isfinite(pv.get("p_cal", math.nan)):
             self.window_preds.setdefault(int(snap["window_id"]), []).append((pv["p_base"], pv["p_cal"]))
@@ -353,8 +361,50 @@ class LiveEngine:
         return "\n".join(lines)
 
     # ---- orchestration -------------------------------------------------------
+    def public_state(self) -> dict:
+        """Snapshot for the web dashboard (plain JSON types; NaN cleaned by the server)."""
+        now = self.clock.now_ns()
+        h = self.state.health(now)
+        venues = []
+        for v, vs in self.state.venues.items():
+            fs = self.feed_stats.get(v, FeedStats(v))
+            venues.append({
+                "name": v, "age_ms": h.get(f"{v}_age_ms"), "skew_ms": h.get(f"{v}_skew_ms"), "msgs": h.get(f"{v}_msgs"),
+                "book_ok": (bool(h[f"{v}_book_ok"]) if vs.cfg.depth_mode else None),
+                "gaps": h.get(f"{v}_gaps"), "resyncs": h.get(f"{v}_resyncs"), "connected": fs.connected,
+                "reconnects": fs.reconnects, "last_error": fs.last_error,
+            })
+        lat = np.array(self.lat_ms) if self.lat_ms else np.array([np.nan])
+        r = self.last_row or {}
+        cur_keys = ("ts", "window_id", "tau_s", "K", "S", "z", "sigma_ann", "p_base", "p_cal", "p_raw", "p_linear",
+                    "mkt_bid", "mkt_ask", "action", "reason", "edge", "frac", "contracts", "ev", "bankroll",
+                    "safe_mode", "safe_reasons", "infer_ms", "score_lag_ms", "nan_frac", "is_warmed_up",
+                    "vol_pct", "perp_vpin", "spot_obi_l1", "perp_svi_300")
+        cur = {k: r.get(k) for k in cur_keys}
+        if r:
+            cur["window_end"] = window_end_ns(int(r["window_id"]))
+            cur["safe_reasons"] = [x for x in str(r.get("safe_reasons", "")).split(",") if x]
+        hist = list(self.history)
+        if hist:
+            cut = hist[-1]["ts"] - 3600 * NS_PER_S
+            hist = [x for x in hist if x["ts"] >= cut]
+        return {
+            "mode": "live", "now": now, "speed": self.clock.speed, "quote_source": self.quotes.name,
+            "initial_bankroll": self.decision.cfg.initial_bankroll, "current": cur, "history": hist,
+            "health": {
+                "venues": venues, "infer_p50": float(np.nanpercentile(lat, 50)), "infer_p99": float(np.nanpercentile(lat, 99)),
+                "queue": self.q.qsize(), "dropped": self.dropped, "parse_errors": self.parse_errors,
+                "recorder": dict(self.rec.written, dropped=self.rec.dropped), "scored": self.n_scored,
+                "latency_budget_ms": self.lcfg.latency_budget_ms,
+            },
+            "live_scores": dict(self.live_scores),
+            "settled": list(self.settled)[-20:][::-1],
+        }
+
     async def run(self, producers: list, rest, duration_s: Optional[float]) -> None:
         self.rest = rest
+        if self.web is not None:
+            await self.web.start()
         tasks = [asyncio.create_task(self.consume(), name="consumer"),
                  asyncio.create_task(self.rec.run(self.stop), name="recorder"),
                  asyncio.create_task(self.resync_loop(), name="resync"),
@@ -377,6 +427,8 @@ class LiveEngine:
                 if t.get_name() != "recorder":
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            if self.web is not None:
+                await self.web.close()
 
 
 def build_sim(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig):
@@ -410,7 +462,10 @@ def main(argv=None) -> None:
     ap.add_argument("--duration", type=float, default=None, help="wall-clock seconds to run")
     ap.add_argument("--cadence", type=float, default=1.0)
     ap.add_argument("--edge", type=float, default=0.03)
-    ap.add_argument("--no-dashboard", action="store_true")
+    ap.add_argument("--no-dashboard", action="store_true", help="disable the terminal dashboard")
+    ap.add_argument("--web-port", type=int, default=8765, help="web dashboard port (0 disables)")
+    ap.add_argument("--web-host", default="127.0.0.1")
+    ap.add_argument("--report", default="artifacts/report.json", help="research report shown in the web dashboard")
     ap.add_argument("--sim", action="store_true", help="simulated Binance-format exchange (offline)")
     ap.add_argument("--sim-speed", type=float, default=30.0)
     ap.add_argument("--sim-days", type=float, default=0.25)
@@ -430,6 +485,10 @@ def main(argv=None) -> None:
             vb = model.engine_cfg["venues"][SPOT]["vpin_bucket_volume"]
             print(f"note: model engine config (VPIN bucket {vb}) is used as-is for parity; retrain on recorded Binance data before trusting live probabilities")
             eng, prods, rest = build_binance(model, a, lcfg)
+        if a.web_port:
+            from .web_dashboard import DashboardServer
+
+            eng.web = DashboardServer(eng.public_state, a.web_host, a.web_port, a.report)
         await eng.run(prods, rest, a.duration)
         if not lcfg.dashboard:
             print(eng.render())

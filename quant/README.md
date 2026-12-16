@@ -21,8 +21,10 @@ quant/
     validation_ev.py      purged walk-forward CV, scoring rules, EV / Kelly backtest
     live_feed.py          Binance WS producers, REST resync, normalisers, simulated exchange
     recorder.py           async gzip/JSONL/Parquet capture + exact-order readers
-    live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, dashboard
-  tests/                  21 tests incl. live == replay bit-exact parity
+    live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
+    web_dashboard.py      local web dashboard server (SSE) + offline log viewer
+    dashboard.html        the dashboard page (self-contained: no CDN, no build step)
+  tests/                  24 tests incl. live == replay bit-exact parity
 ```
 
 ## Quick start
@@ -47,6 +49,21 @@ Live engine against Binance spot + USDS-M perp (needs network access to the Bina
 
 ```bash
 python -m btc15m.live_scorer --model artifacts/model.pkl --out live_out
+```
+
+### Web dashboard
+
+The live engine serves a web dashboard while it runs. Open <http://127.0.0.1:8765/> in a browser.
+
+- **Live tab:** the calibrated probability, the time left to settlement, price vs strike, the paper decision and why, and safe-mode status. It also shows probability, price and bankroll charts, feed health, and settled windows with running Brier scores.
+- **Research tab:** reads `artifacts/report.json` and shows out-of-sample accuracy, bootstrap confidence intervals, the calibration curve, results by market regime, the backtest and feature importance.
+
+Use `--web-port 0` to turn it off, `--web-port N` for another port, and `--report PATH` to point at a different research report. It binds to 127.0.0.1 only.
+
+To look at saved logs when the bot is not running:
+
+```bash
+python -m btc15m.web_dashboard --live-dir live_out --report artifacts/report.json
 ```
 
 Retrain from what the live engine recorded:
