@@ -182,6 +182,25 @@ def test_kalshi_engine_official_settlement_and_parity(tmp_path):
     assert st["model"]["bankroll"] == pytest.approx(eng.decision.bankroll)
     ps = eng.public_state()
     assert ps["paper"]["model"] == eng.decision.bankroll and ps["live_scores"]["n_official"] >= 2
+    # the dashboard's bet list: side, stake and result of every paper bet, newest first
+    bets = ps["paper"]["bets"]
+    n_fill = sum(f["kind"] == "fill" for f in fills)
+    assert len(bets) == min(n_fill, 50) and bets[0]["ts"] >= bets[-1]["ts"]
+    for b in bets:
+        assert b["side"] in ("buy_yes", "buy_no") and b["stake"] == pytest.approx(b["contracts"] * b["price"])
+        assert b["status"] in ("open", "won", "lost", "void")
+    settled = {(f["strategy"], f["window_id"]): f["pnl"] for f in fills if f["kind"] == "settle"}
+    for b in bets:
+        if b["status"] in ("won", "lost"):
+            assert b["pnl"] == pytest.approx(settled[(b["strategy"], b["window_id"])])
+    assert any(b["status"] in ("won", "lost") for b in bets)
+    # after a restart the list is rebuilt from paper_fills.jsonl
+    clock2 = SimClock(int(tape.regime_ts[0]), 1.0)
+    eng2 = LiveEngine(model, LiveConfig(out_dir=out, persist_paper=True, dashboard=False), clock2, _FakeKalshi(clock2, -1), kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
+                      source=eng.source)
+    eng2.model_path = ""
+    assert "restored" in eng2.load_paper()
+    assert [(b["window_id"], b["status"]) for b in eng2.public_state()["paper"]["bets"]] == [(b["window_id"], b["status"]) for b in bets]
 
     # features: still live == replay (Kalshi records are in the raw log but never reach the state)
     live = load_scored(out)

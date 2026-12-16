@@ -24,7 +24,7 @@ quant/
     live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
-  tests/                  42 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
+  tests/                  43 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -112,7 +112,7 @@ How the test works:
 - **Benchmark.** The same rules also bet on the simple formula (`p_base`). The model is only worth something if it beats the formula and Kalshi's own price (Brier on the same snapshots).
 - **Rules, fixed for the whole test:** $1,000 start, bet only with at least 3 points of edge after fees, quarter Kelly, at most 5 % of the bankroll per window, one entry per window, entries between 30 s and 870 s before close, stop for the day after a 10 % drawdown. Run it for 2 to 4 weeks without changing anything.
 
-The paper account is kept in `live_out/paper_state.json` and every fill in `live_out/paper_fills.jsonl`, so a restart continues the same test. If the rules or the model file change, the bot refuses to continue that account: use a new `--out` folder, or `--reset-paper` to start over. `--quotes proxy` uses our own synthetic quotes instead of Kalshi, `--quotes none` turns quotes off, and `--kalshi-base URL` points at another API host.
+The dashboard lists every paper bet (YES or NO, contracts, price, amount staked, result and P&L), and the Decision tile shows the bet taken in the current window. The paper account is kept in `live_out/paper_state.json` and every fill in `live_out/paper_fills.jsonl`, so a restart continues the same test. If the rules or the model file change, the bot refuses to continue that account: use a new `--out` folder, or `--reset-paper` to start over. `--quotes proxy` uses our own synthetic quotes instead of Kalshi, `--quotes none` turns quotes off, and `--kalshi-base URL` points at another API host.
 
 All Kalshi responses are recorded with the price feed, so after 1 to 2 weeks you can retrain on real data with the command above that uses `--recorded live_out`.
 

@@ -197,6 +197,7 @@ class LiveEngine:
                             "n_mkt": 0, "brier_mkt": 0.0, "brier_cal_m": 0.0, "brier_base_m": 0.0,
                             "n_official": 0, "n_agree": 0, "pnl": 0.0, "pnl_base": 0.0, "fills": 0, "fills_base": 0}
         self.settled: Deque[dict] = deque(maxlen=50)
+        self.bets: Deque[dict] = deque(maxlen=200)  # recent paper bets (both strategies) for the dashboard
         self.history: Deque[dict] = deque(maxlen=7200)  # compact rows for the web dashboard
         self.n_scored = 0
         self.web = None  # optional web_dashboard.DashboardServer
@@ -423,7 +424,43 @@ class LiveEngine:
         self.save_paper()
 
     # ---- paper account persistence -------------------------------------------
+    def _track_bet(self, rec: dict) -> None:
+        """Keep the recent-bets list (fill -> open, settle -> won / lost / void)."""
+        kind = rec.get("kind")
+        if kind == "reset":
+            self.bets.clear()
+        elif kind == "fill":
+            k, c = int(rec.get("contracts") or 0), rec.get("cost")
+            self.bets.append({"ts": rec.get("ts"), "window_id": rec.get("window_id"), "ticker": rec.get("ticker"),
+                              "strategy": rec.get("strategy"), "side": rec.get("side"), "contracts": k, "price": c,
+                              "stake": k * c if c is not None else None, "edge": rec.get("edge"), "p": rec.get("p"),
+                              "status": "open", "pnl": None})
+        elif kind == "settle":
+            for b in reversed(self.bets):
+                if b["strategy"] == rec.get("strategy") and b["window_id"] == rec.get("window_id") and b["status"] == "open":
+                    y, pnl = rec.get("y"), rec.get("pnl")
+                    b["pnl"] = pnl
+                    b["status"] = "void" if y is None or y < 0 else ("won" if (pnl or 0) > 0 else "lost")
+                    break
+
+    def _replay_bets(self) -> None:
+        """After a restart, rebuild the recent-bets list from paper_fills.jsonl."""
+        import json
+
+        if not os.path.exists(self.fills_path):
+            return
+        try:
+            with open(self.fills_path) as f:
+                for line in f:
+                    try:
+                        self._track_bet(json.loads(line))
+                    except ValueError:
+                        continue
+        except OSError:
+            pass
+
     def _log_fill(self, rec: dict) -> None:
+        self._track_bet(rec)
         if not self.lcfg.persist_paper:
             return
         try:
@@ -472,6 +509,7 @@ class LiveEngine:
             return "new paper account"
         if self.lcfg.reset_paper:
             os.replace(self.paper_path, self.paper_path + f".reset-{int(time.time())}")
+            self._log_fill({"kind": "reset", "ts": self.clock.now_ns()})
             return "paper account reset (old state kept as paper_state.json.reset-*)"
         with open(self.paper_path) as f:
             st = json.load(f)
@@ -482,6 +520,7 @@ class LiveEngine:
         self.decision.load_state(st["model"])
         self.shadow.load_state(st["formula"])
         self.live_scores.update(st.get("live_scores", {}))
+        self._replay_bets()
         return f"paper account restored from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}"
 
     # ---- auxiliary tasks -----------------------------------------------------
@@ -621,7 +660,7 @@ class LiveEngine:
                       "open_formula": sum(len(v) for v in self.shadow.open.values()),
                       "awaiting_official": len(self.pending_settle), "max_dd_model": self.decision.max_dd,
                       "max_dd_formula": self.shadow.max_dd, "halted": self.decision.halted,
-                      "rules": self._paper_config()["decision"]},
+                      "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1]},
             "warmup_needed": self.ecfg.warmup_min_rv_returns, "tick": self.tick(),
             "initial_bankroll": self.decision.cfg.initial_bankroll, "current": cur, "history": hist,
             "health": {

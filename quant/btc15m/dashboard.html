@@ -180,6 +180,9 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
     <h2>Paper test vs Kalshi KXBTC15M</h2>
     <div class="sub" id="paper-sub">Fake money. Read-only market data; no orders are ever sent.</div>
     <div class="grid tiles" id="paper-tiles" style="margin:10px 0 0"></div>
+    <h2 style="margin-top:14px">Paper bets</h2>
+    <div class="sub">Newest first. Price per contract includes Kalshi's fee and slippage; a contract pays $1 if it wins.</div>
+    <div class="scroll" id="paper-bets"></div>
     <details><summary>Rules (fixed for the whole test)</summary><div class="scroll" id="paper-rules"></div></details>
   </div>
 
@@ -418,6 +421,11 @@ function renderLive() {
     const px = c.action === "buy_yes" ? c.mkt_ask : 1 - c.mkt_bid;
     $("t-action-note").textContent = `${c.contracts} contracts at ${num(px * 100, 1)}¢ · edge ${(c.edge * 100).toFixed(1)} pts after fees`;
   }
+  const myBet = ((s.paper && s.paper.bets) || []).find((b) => b.strategy === "model" && b.window_id === c.window_id);
+  if (myBet && c.action === "abstain") {
+    $("t-action").textContent = `Bet ${myBet.side === "buy_yes" ? "YES" : "NO"}`;
+    $("t-action-note").textContent = `$${num(myBet.stake)} staked this window: ${myBet.contracts} contracts at ${num(myBet.price * 100, 1)}¢ · pays $${num(myBet.contracts, 2)} if it wins`;
+  }
   const reasons = c.safe_reasons || [];
   if (s.mode === "offline") $("t-status").innerHTML = status("warning", "Bot not running");
   else if (noData || !c.ts) $("t-status").innerHTML = status("critical", "WAITING FOR LIVE FEED / SAFE MODE");
@@ -521,6 +529,16 @@ function renderPaper(s) {
     tile("Our outcome = Kalshi's", agree, "Coinbase 60 s average vs CF Benchmarks BRTI"),
     tile("Brier on quoted snapshots", ls.n_mkt ? (ls.brier_cal_m < ls.brier_mkt ? status("good", "Model beats Kalshi") : status("warning", "Kalshi beats model")) : "—", bm),
   ].join("");
+  const bets = p.bets || [];
+  const SIDE = { buy_yes: "YES", buy_no: "NO" };
+  const ST = { open: () => "Open", won: () => status("good", "Won"), lost: () => status("critical", "Lost"), void: () => "No result (refunded)" };
+  $("paper-bets").innerHTML = bets.length ? `<table><thead><tr><th>Time (UTC)</th><th>Market</th><th>Strategy</th><th>Bet</th>
+    <th class="num">Contracts</th><th class="num">Price</th><th class="num">Staked</th><th class="num">Pays if it wins</th><th class="num">Edge</th><th>Result</th><th class="num">P&amp;L</th></tr></thead><tbody>${
+    bets.map((b) => `<tr><td>${utc(b.ts)}</td><td>${esc(b.ticker || b.window_id)}</td><td>${b.strategy === "model" ? "Model" : "Formula"}</td>
+      <td><b>${SIDE[b.side] || esc(b.side)}</b></td><td class="num">${num(b.contracts, 0)}</td><td class="num">${num(b.price * 100, 1)}¢</td>
+      <td class="num">$${num(b.stake)}</td><td class="num">$${num(b.contracts, 2)}</td><td class="num">${fin(b.edge) ? (b.edge * 100).toFixed(1) + " pts" : "—"}</td>
+      <td>${(ST[b.status] || (() => esc(b.status)))()}</td><td class="num ${moneyCls(b.pnl)}">${b.status === "open" ? "—" : money(b.pnl)}</td></tr>`).join("")
+  }</tbody></table>` : `<div class="sub">No bets yet. The bot bets only when its edge after fees is at least ${num(((p.rules || {}).edge_threshold || 0.03) * 100, 0)} points.</div>`;
   const r = p.rules || {};
   $("paper-rules").innerHTML = `<table><tbody>${Object.entries(r).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${esc(String(v))}</td></tr>`).join("")}</tbody></table>`;
   $("paper-sub").textContent = `Fake money ($${num(init, 0)} start). Read-only market data from ${s.kalshi.base || "Kalshi"}; no orders are ever sent.` + (p.halted ? " Daily loss limit hit: no new bets today." : "");
