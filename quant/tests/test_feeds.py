@@ -164,3 +164,15 @@ def test_live_equals_replay_coinbase_format(tmp_path):
     for c in snaps.columns:
         if c != "ts":
             assert _same(j[c + "_live"].astype(float), j[c + "_rep"]).all(), c
+
+
+def test_ssl_context_verifies_and_has_roots():
+    import ssl
+
+    from btc15m.live_feed import describe_ws_error, ssl_context
+
+    ctx = ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED and ctx.check_hostname
+    assert ctx.cert_store_stats()["x509_ca"] > 0  # certifi roots loaded even if the system store is empty
+    msg = describe_ws_error(ssl.SSLCertVerificationError("[SSL: CERTIFICATE_VERIFY_FAILED] x"), "wss://x")
+    assert "pip install -U certifi" in msg

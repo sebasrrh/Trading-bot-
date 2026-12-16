@@ -300,10 +300,38 @@ def control_msg(clock: Clock, venue: str, kind: str) -> RawMsg:
     return RawMsg(clock.now_ns(), venue, "control", json.dumps({"kind": kind}), next_seq())
 
 
+_SSL_CTX = None
+
+
+def ssl_context():
+    """TLS context that verifies certificates (never disabled). Starts from the
+    system store (which honours SSL_CERT_FILE) and adds certifi's CA bundle:
+    the python.org installer for macOS ships with no root certificates, which
+    otherwise fails every wss:// / https:// connect with
+    CERTIFICATE_VERIFY_FAILED."""
+    global _SSL_CTX
+    if _SSL_CTX is None:
+        import ssl
+
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+
+            ctx.load_verify_locations(cafile=certifi.where())
+        except (ImportError, OSError):
+            pass
+        _SSL_CTX = ctx
+    return _SSL_CTX
+
+
 def describe_ws_error(e: Exception, url: str) -> str:
     """Readable reason for a failed connect, with the HTTP status if any."""
     status = getattr(getattr(e, "response", None), "status_code", None) or getattr(e, "status_code", None)
     msg = f"{type(e).__name__}: {e}"
+    if "CERTIFICATE_VERIFY_FAILED" in msg:
+        return ("TLS certificate check failed: this Python has no root certificates. "
+                "Run: pip install -U certifi  (or, for python.org on macOS, open "
+                "'/Applications/Python 3.x/Install Certificates.command'). " + msg)
     if status == 451 or "451" in msg:
         return ("HTTP 451: this exchange refuses connections from your region "
                 "(Binance does this in the US). Use --feed coinbase or --feed bitstamp.")
@@ -350,7 +378,8 @@ class WSProducer:
         attempt = 0
         while not stop.is_set():
             try:
-                async with connect(self.url, ping_interval=20, ping_timeout=20, open_timeout=10,
+                tls = {"ssl": ssl_context()} if self.url.startswith("wss://") else {}
+                async with connect(self.url, **tls, ping_interval=20, ping_timeout=20, open_timeout=10,
                                    close_timeout=2, max_size=2**25, max_queue=4096) as ws:
                     for m in self.subscribe:
                         await ws.send(m)
@@ -404,7 +433,7 @@ async def fetch_text(url: str, timeout: float = 5.0, headers: Optional[dict] = N
 
     def _get() -> str:
         req = urllib.request.Request(url, headers={"User-Agent": "btc15m-research/0.1", **(headers or {})})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_context() if url.startswith("https://") else None) as r:
             return r.read().decode()
 
     return await asyncio.to_thread(_get)
