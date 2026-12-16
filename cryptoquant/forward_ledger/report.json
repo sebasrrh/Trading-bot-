@@ -1,5 +1,5 @@
 {
-  "generated_at_ms": 1797308665933,
+  "generated_at_ms": 1797420040009,
   "freeze": {
     "strategy": "ema_4h_crossover",
     "strategy_version": "forward-1",
@@ -9,29 +9,194 @@
     "forward_start_ms": 1797321600000
   },
   "decisions": {
-    "count": 0,
-    "by_action": {},
-    "latest": null
+    "count": 6,
+    "by_action": {
+      "no_trade": 6
+    },
+    "latest": {
+      "action": "no_trade",
+      "bar_open_ms": 1797393600000,
+      "close": 44574.74,
+      "decision_at_ms": 1797408000000,
+      "ema_fast": 47292.77470664407,
+      "ema_slow": 55875.11844666085,
+      "provenance": "forward",
+      "record_delay_ms": 11938935,
+      "recorded_at_ms": 1797419938935,
+      "state_long": false
+    }
   },
   "monitoring": {
-    "runs": 1,
-    "decisions_with_timely_run": 0,
-    "decision_coverage": null,
-    "ws_sessions": 1,
+    "runs": 3,
+    "decisions_with_timely_run": 1,
+    "decision_coverage": 0.16666666666666666,
+    "ws_sessions": 3,
     "ws_observation_errors": 0,
     "ws_reconnects": 0,
     "ws_sessions_disconnected_at_check": 0,
-    "ws_messages": 26682,
+    "ws_messages": 61459,
     "ws_invalid_messages": 0,
     "book_gaps": 0,
     "book_corruptions": 0,
-    "liquidity_observations": 1,
+    "liquidity_observations": 3,
     "liquidity_vetoes": 0,
     "liquidity_veto_reasons": {},
     "rest_rejected_rows": 0,
     "events": {},
     "max_abs_clock_offset_ms": 6
   },
-  "status": "no forward data yet",
-  "weeks_observed": 0.0
+  "window": {
+    "start_ms": 1797321600000,
+    "end_ms": 1797419700000,
+    "bars_15m": 109
+  },
+  "weeks_observed": 0.16220238095238096,
+  "results": {
+    "signal_ledger": {
+      "equity": {
+        "days": 1.1354166666666667,
+        "start_equity": 27.77777777777778,
+        "end_equity": 27.77777777777778,
+        "net_return": 0.0,
+        "cagr": null,
+        "max_drawdown": 0.0,
+        "max_drawdown_days": 0,
+        "first_10pct_drawdown": null,
+        "sharpe": null,
+        "sortino": null,
+        "sharpe_ci95": null,
+        "psr_vs_0": null,
+        "exposure": 0.0,
+        "turnover_per_year": 0.0,
+        "skipped_min_notional": 0
+      },
+      "trades": {
+        "trades": 0,
+        "episodes": 0
+      },
+      "costs": {
+        "total_quote": 0.0,
+        "total_bps_of_initial": 0.0
+      },
+      "completed_trades": 0
+    },
+    "paper_ledger": {
+      "equity": {
+        "days": 1.1354166666666667,
+        "start_equity": 27.77777777777778,
+        "end_equity": 27.77777777777778,
+        "net_return": 0.0,
+        "cagr": null,
+        "max_drawdown": 0.0,
+        "max_drawdown_days": 0,
+        "first_10pct_drawdown": null,
+        "sharpe": null,
+        "sortino": null,
+        "sharpe_ci95": null,
+        "psr_vs_0": null,
+        "exposure": 0.0,
+        "turnover_per_year": 0.0,
+        "skipped_min_notional": 0
+      },
+      "trades": {
+        "trades": 0,
+        "episodes": 0
+      },
+      "costs": {
+        "total_quote": 0.0,
+        "total_bps_of_initial": 0.0
+      },
+      "completed_trades": 0
+    },
+    "buy_and_hold": {
+      "equity": {
+        "days": 1.1354166666666667,
+        "start_equity": 27.77777777777778,
+        "end_equity": 27.531998048504942,
+        "net_return": -0.00884807025382206,
+        "cagr": null,
+        "max_drawdown": -0.012065975636304183,
+        "max_drawdown_days": 1,
+        "first_10pct_drawdown": null,
+        "sharpe": -7.766005225153061,
+        "sortino": -9.862436171076306,
+        "sharpe_ci95": null,
+        "psr_vs_0": null,
+        "exposure": 0.9908256880733946,
+        "turnover_per_year": 634.2653654535707,
+        "skipped_min_notional": 0
+      },
+      "trades": {
+        "trades": 1,
+        "episodes": 1,
+        "mean_net_bps": -89.76792746840268,
+        "median_net_bps": -89.76792746840268,
+        "mean_gross_bps": -65.954799503396,
+        "mean_cost_bps": 23.813127965006675,
+        "win_rate": 0.0,
+        "avg_win_bps": null,
+        "avg_loss_bps": -89.76792746840268,
+        "profit_factor": 0.0,
+        "expectancy_bps": -89.76792746840268,
+        "best_bps": -89.76792746840268,
+        "worst_bps": -89.76792746840268,
+        "sum_net_log": -0.009017326911049093,
+        "avg_bars_held": 108.0,
+        "exit_reasons": {
+          "period_end": 1
+        },
+        "ambiguous_bars": 0,
+        "bootstrap_mean_bps_ci95": null,
+        "p_mean_le_0": null,
+        "t_stat": null
+      },
+      "costs": {
+        "total_quote": 0.06513392223775794,
+        "total_bps_of_initial": 23.448212005592858
+      },
+      "completed_trades": 0
+    },
+    "no_trade": {
+      "equity": {
+        "days": 1.1354166666666667,
+        "start_equity": 27.77777777777778,
+        "end_equity": 27.77777777777778,
+        "net_return": 0.0,
+        "cagr": null,
+        "max_drawdown": 0.0,
+        "max_drawdown_days": 0,
+        "first_10pct_drawdown": null,
+        "sharpe": null,
+        "sortino": null,
+        "sharpe_ci95": null,
+        "psr_vs_0": null,
+        "exposure": 0.0,
+        "turnover_per_year": 0.0,
+        "skipped_min_notional": 0
+      },
+      "trades": {
+        "trades": 0,
+        "episodes": 0
+      },
+      "costs": {
+        "total_quote": 0.0,
+        "total_bps_of_initial": 0.0
+      },
+      "completed_trades": 0
+    }
+  },
+  "execution_accuracy": {
+    "fills": [],
+    "mean_adverse_vs_model_bps": null,
+    "rejected_orders": 0,
+    "rejected_reasons": {}
+  },
+  "evaluation": {
+    "verdict": "IN PROGRESS",
+    "reason": "0.2 of 12 initial weeks observed",
+    "weeks_observed": 0.16220238095238096,
+    "independent_completed_trades": 0,
+    "next_review_week": 12,
+    "live_trading": "disabled; requires the owner's explicit approval"
+  }
 }
