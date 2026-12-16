@@ -208,3 +208,17 @@ def test_paper_state_refuses_changed_rules(tmp_path):
     e3 = mk(kalshi_paper_config(edge_threshold=0.01))
     with pytest.raises(SystemExit):
         e3.load_paper()
+
+
+def test_real_kalshi_format_deci_cent():
+    """Shape seen from the real API (Dec 2026): orderbook_fp, deci-cent prices, fractional sizes."""
+    from btc15m.kalshi import parse_market, parse_orderbook
+    ob = {"orderbook_fp": {
+        "no_dollars": [["0.0010", "2357506.05"], ["0.9900", "901.00"], ["0.9910", "2470.87"]],
+        "yes_dollars": [["0.0010", "1141667.93"], ["0.0070", "1430.80"], ["0.0080", "366.71"]]}}
+    b = parse_orderbook(ob)
+    assert abs(b["yes_bid"] - 0.008) < 1e-12 and abs(b["yes_bid_size"] - 366.71) < 1e-9
+    assert abs(b["yes_ask"] - 0.009) < 1e-12 and abs(b["yes_ask_size"] - 2470.87) < 1e-9
+    m = parse_market({"ticker": "KXBTC15M-26DEC161730-30", "open_time": "2026-12-16T22:15:00Z",
+                      "close_time": "2026-12-16T22:30:00Z", "status": "active", "floor_strike": 44040.1})
+    assert m.is_15m_window and m.floor_strike == 44040.1

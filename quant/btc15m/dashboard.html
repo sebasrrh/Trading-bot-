@@ -416,7 +416,7 @@ function renderLive() {
   $("t-action-note").textContent = (c.action && c.action !== "abstain" ? `stake ${pct(c.frac, 2)} of bankroll` : (WHY[c.reason] || c.reason || "—")) + edgeTxt;
   if (c.action && c.action !== "abstain" && fin(c.contracts) && s.kalshi) {
     const px = c.action === "buy_yes" ? c.mkt_ask : 1 - c.mkt_bid;
-    $("t-action-note").textContent = `${c.contracts} contracts at ${num(px * 100, 0)}¢ · edge ${(c.edge * 100).toFixed(1)} pts after fees`;
+    $("t-action-note").textContent = `${c.contracts} contracts at ${num(px * 100, 1)}¢ · edge ${(c.edge * 100).toFixed(1)} pts after fees`;
   }
   const reasons = c.safe_reasons || [];
   if (s.mode === "offline") $("t-status").innerHTML = status("warning", "Bot not running");
@@ -485,7 +485,7 @@ function renderLive() {
     { h: "Reconnects", num: 1, f: (r) => r.reconnects ?? "—" },
   ], v.concat(s.kalshi ? [{ name: "kalshi " + (s.kalshi.ticker || "(no open market)"), connected: s.kalshi.connected, age_ms: s.kalshi.age_ms,
        skew_ms: null, msgs: null, book_ok: null, gaps: null, reconnects: s.kalshi.errors }] : []));
-  if (s.kalshi && fin(s.kalshi.yes_bid)) $("health-sub").textContent += ` · Kalshi YES ${num(s.kalshi.yes_bid * 100, 0)}¢ × ${num(s.kalshi.yes_bid_size, 0)} / ${num(s.kalshi.yes_ask * 100, 0)}¢ × ${num(s.kalshi.yes_ask_size, 0)} (request ${num(s.kalshi.request_ms, 0)} ms)`;
+  if (s.kalshi && fin(s.kalshi.yes_bid)) $("health-sub").textContent += ` · Kalshi YES ${num(s.kalshi.yes_bid * 100, 1)}¢ × ${num(s.kalshi.yes_bid_size, 0)} / ${num(s.kalshi.yes_ask * 100, 1)}¢ × ${num(s.kalshi.yes_ask_size, 0)} (request ${num(s.kalshi.request_ms, 0)} ms)`;
 
   // settlements
   const ls = s.live_scores || {};

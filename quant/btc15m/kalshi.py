@@ -300,8 +300,17 @@ async def check_kalshi(bases: Tuple[str, ...] = DEFAULT_BASES) -> int:
     print(f"market        : {m.ticker}  window {fmt_ts(m.open_ns)[11:16]}-{fmt_ts(m.close_ns)[11:16]} UTC  status={m.status}")
     if m.floor_strike == m.floor_strike:
         print(f"Kalshi strike : ${m.floor_strike:,.2f}")
-    print(f"YES bid / ask : {b['yes_bid'] * 100:.0f}c x {b['yes_bid_size']:.0f}  /  {b['yes_ask'] * 100:.0f}c x {b['yes_ask_size']:.0f}"
+    print(f"YES bid / ask : {b['yes_bid'] * 100:.1f}c x {b['yes_bid_size']:,.0f}  /  {b['yes_ask'] * 100:.1f}c x {b['yes_ask_size']:,.0f}"
           f"   ({kq.last_request_ms:.0f} ms)")
+    tau = (m.close_ns - now) / NS_PER_S
+    print(f"time to close : {tau:.0f} s")
+    try:  # spot for comparison with the strike (Coinbase public REST)
+        j = json.loads(await fetch_text("https://api.exchange.coinbase.com/products/BTC-USD/ticker", timeout=5.0))
+        px = float(j["price"])
+        extra = f"  ({(px / m.floor_strike - 1) * 1e4:+.1f} bps vs strike)" if m.floor_strike == m.floor_strike else ""
+        print(f"Coinbase spot : ${px:,.2f}{extra}")
+    except Exception as e:  # noqa: BLE001
+        print(f"Coinbase spot : skipped ({type(e).__name__})")
     try:
         j = await kq._get(f"/markets?series_ticker={SERIES}&status=settled&limit=3", "markets")
         for s in (j.get("markets") or [])[:3]:
