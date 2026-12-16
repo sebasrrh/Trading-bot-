@@ -189,6 +189,19 @@ class DecisionConfig:
     tau_max_s: float = 870.0
     max_entries_per_window: int = 1
     initial_bankroll: float = 1000.0
+    #: Kalshi-style fills: whole contracts, fee ceil'd to the cent per order,
+    #: size capped by the contracts resting at the touch
+    integer_contracts: bool = False
+    fee_rounding: str = "none"  # 'none' | 'per_order_cent'
+
+
+def kalshi_paper_config(**kw) -> "DecisionConfig":
+    """The pre-registered paper-test rules for Kalshi KXBTC15M (see README)."""
+    base = dict(edge_threshold=0.03, slippage=0.005, kelly_alpha=0.25, max_frac_per_window=0.05, daily_dd_cap=0.10,
+                tau_min_s=30.0, tau_max_s=870.0, max_entries_per_window=1, initial_bankroll=1000.0,
+                integer_contracts=True, fee_rounding="per_order_cent")
+    base.update(kw)
+    return DecisionConfig(**base)
 
 
 @dataclass
@@ -228,7 +241,14 @@ class DecisionEngine:
             self.day_start = self.bankroll
             self.halted = False
 
-    def decide(self, p: float, bid: float, ask: float, tau_s: float, wid: int, ts: int, safe_mode: bool = False) -> Decision:
+    def order_fee(self, price: float, k: float) -> float:
+        """Total fee for one order of k contracts at ``price``."""
+        if self.cfg.fee_rounding == "per_order_cent" and self.cfg.fee_model == "pq":
+            return math.ceil(round(self.cfg.taker_fee_coef * k * price * (1 - price) * 100.0, 9)) / 100.0
+        return self.fee(min(price, 0.999)) * k
+
+    def decide(self, p: float, bid: float, ask: float, tau_s: float, wid: int, ts: int, safe_mode: bool = False,
+               bid_size: float = math.nan, ask_size: float = math.nan) -> Decision:
         c = self.cfg
         self._roll_day(ts)
         if safe_mode:
@@ -259,7 +279,36 @@ class DecisionEngine:
             return Decision("abstain", "window_cap", edge, cost)
         stake = frac * self.bankroll
         k = stake / cost
+        if c.integer_contracts or c.fee_rounding != "none":
+            # buying NO at 1-bid takes the YES bid's size; YES at ask takes the NO bid's
+            avail = ask_size if side == "buy_yes" else bid_size
+            if avail == avail:
+                k = min(k, avail)
+            if c.integer_contracts:
+                k = math.floor(k + 1e-9)
+            if k < 1:
+                return Decision("abstain", "no_depth" if avail == avail and avail < 1 else "stake_below_one_contract", edge, cost)
+            px = min((ask if side == "buy_yes" else 1.0 - bid) + c.slippage, 0.999)
+            cost = px + self.order_fee(px, k) / k
+            edge = q - cost
+            if edge < c.edge_threshold:
+                return Decision("abstain", "edge_below_threshold", edge, cost)
+            frac = k * cost / self.bankroll
         return Decision(side, "edge", edge, cost, frac, k, k * edge)
+
+    # ---- persistence (multi-week paper tests survive restarts) -------------
+    def to_state(self) -> dict:
+        return {"bankroll": self.bankroll, "peak": self.peak, "max_dd": self.max_dd, "day": self.day,
+                "day_start": self.day_start, "halted": self.halted,
+                "open": {str(k): v for k, v in self.open.items()}, "entries": {str(k): v for k, v in self.entries.items()},
+                "window_frac": {str(k): v for k, v in self.window_frac.items()}, "n_fills": len(self.fills)}
+
+    def load_state(self, st: dict) -> None:
+        self.bankroll, self.peak, self.max_dd = st["bankroll"], st["peak"], st["max_dd"]
+        self.day, self.day_start, self.halted = st["day"], st["day_start"], st["halted"]
+        self.open = {int(k): v for k, v in st["open"].items()}
+        self.entries = {int(k): v for k, v in st["entries"].items()}
+        self.window_frac = {int(k): v for k, v in st["window_frac"].items()}
 
     def fill(self, d: Decision, wid: int, ts: int, p: float) -> None:
         if d.action == "abstain":
@@ -389,7 +438,7 @@ def run_research(a: argparse.Namespace) -> dict:
     tape = None
     if a.dataset:
         df = pd.read_parquet(a.dataset)
-        cfg = preset_config(("synthetic_spot" if a.preset == "synthetic_spot" else "synthetic") if "regime" in df else a.preset)
+        cfg = preset_config((a.preset if a.preset in ("synthetic_spot", "kalshi_spot") else "synthetic") if "regime" in df else a.preset)
         print(f"loaded dataset {a.dataset}")
     elif a.recorded:
         cfg = preset_config(a.preset)
@@ -398,9 +447,10 @@ def run_research(a: argparse.Namespace) -> dict:
         df = build_dataset(snaps, settles)
     else:
         print(f"== synthetic market: {a.days:g} days, seed {a.seed} ==")
-        syn = "synthetic_spot" if a.preset == "synthetic_spot" else "synthetic"
-        if syn == "synthetic_spot":
-            print("   spot venue only (for Coinbase / Bitstamp live feeds)")
+        syn = a.preset if a.preset in ("synthetic_spot", "kalshi_spot") else "synthetic"
+        if syn != "synthetic":
+            print("   spot venue only (Coinbase / Bitstamp live feeds)"
+                  + ("; Kalshi KXBTC15M strike/settlement: 60 s averages" if syn == "kalshi_spot" else ""))
         df, tape, cfg = make_synthetic_dataset(a.days, a.seed, a.cadence, preset=syn)
     engine_cfg = cfg.to_dict()
     if not a.dataset:
@@ -499,7 +549,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--recorded", help="recorder root to replay instead of synthetic data")
     ap.add_argument("--dataset", help="reuse a dataset.parquet from an earlier run")
     ap.add_argument("--preset", default="binance",
-                    help="synthetic run: 'synthetic_spot' trains a spot-only model (Coinbase/Bitstamp); "
+                    help="synthetic run: 'synthetic_spot' trains a spot-only model (Coinbase/Bitstamp), "
+                         "'kalshi_spot' a spot-only model for Kalshi KXBTC15M (60 s average strike/settlement); "
                          "--recorded: binance | coinbase | bitstamp | path/to/run_info.json")
     ap.add_argument("--out", default="artifacts")
     run_research(ap.parse_args(argv))

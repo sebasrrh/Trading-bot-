@@ -100,7 +100,7 @@ class EngineConfig:
     leadlag_horizons_s: Tuple[int, ...] = (1, 5, 30)
     basis_half_life_s: float = 1800.0
     depth_ew_half_life_s: float = 60.0
-    strike_rule: str = "open"  # 'open' | 'prev_close' | 'round:<step>'
+    strike_rule: str = "open"  # 'open' | 'prev_close' | 'round:<step>' | 'avg60' (Kalshi KXBTC15M)
     tie_up: bool = True  # outcome = 1{S_T >= K} (True) or 1{S_T > K}
     settlement_grace_s: float = 2.0
     warmup_min_rv_returns: int = 180  # 15 min of 5 s returns
@@ -140,8 +140,11 @@ def preset_config(name: str = "synthetic") -> EngineConfig:
         # one spot venue, no perp: cross-venue features (basis, lead-lag,
         # funding, OI) are NaN and the settlement venue is also the "lead".
         depth = "stream" if name in ("coinbase", "bitstamp") else "spot"
-        vb = 5.0 if name == "synthetic_spot" else 2.0
-        return EngineConfig(venues={SPOT: VenueConfig(SPOT, "book", depth, vpin_bucket_volume=vb)}, lead_venue=SPOT)
+        vb = 2.0 if name in ("coinbase", "bitstamp") else 5.0
+        # 'kalshi_spot': the Kalshi KXBTC15M contract — strike and settlement are
+        # 60 one-second prices averaged over the minute before open / close
+        rule = "avg60" if name == "kalshi_spot" else "open"
+        return EngineConfig(venues={SPOT: VenueConfig(SPOT, "book", depth, vpin_bucket_volume=vb)}, lead_venue=SPOT, strike_rule=rule)
     elif name.endswith(".json"):
         # a live run's run_info.json: replay recorded data with the exact
         # engine config the live engine used (parity)
@@ -155,7 +158,7 @@ def preset_config(name: str = "synthetic") -> EngineConfig:
 
 
 #: presets with only a spot venue (public USD exchanges have no perp)
-SPOT_ONLY_PRESETS = ("synthetic_spot", "coinbase", "bitstamp")
+SPOT_ONLY_PRESETS = ("synthetic_spot", "kalshi_spot", "coinbase", "bitstamp")
 
 
 # --------------------------------------------------------------------------
@@ -569,18 +572,48 @@ class StrikeTracker:
     the last trade with exch_ts < T (the 15m candle close).
     """
 
+    #: seconds averaged by the 'avg60' rule
+    AVG_S = 60
+
     def __init__(self, rule: str, tie_up: bool, grace_s: float, keep: int = 8) -> None:
         self.rule = rule
         self.tie_up = tie_up
         self.grace_ns = int(grace_s * NS_PER_S)
         self.keep = keep
+        # 'avg60': one price per epoch second m = last trade with exch_ts < m s
+        # (previous-tick sampling, like the 1 Hz index prints Kalshi averages)
+        self.samples: Dict[int, float] = {}
+        self.last_px = NAN
+        self.filled_to: Optional[int] = None  # highest second sampled
         # wid -> [open_exch_ts, open_px, close_exch_ts, close_px]
         self.w: Dict[int, List[float]] = {}
         self.closes: Dict[int, float] = {}
         self.finalized: Dict[int, bool] = {}
         self.out: Deque[dict] = deque(maxlen=10000)
 
+    def _fill_to(self, m_hi: int) -> None:
+        if self.last_px != self.last_px:
+            self.filled_to = m_hi
+            return
+        lo = m_hi - 2 * self.AVG_S if self.filled_to is None else max(self.filled_to, m_hi - 2400)
+        for m in range(lo + 1, m_hi + 1):
+            self.samples[m] = self.last_px
+        self.filled_to = max(self.filled_to or m_hi, m_hi)
+        if len(self.samples) > 2600:
+            for k in sorted(self.samples)[: len(self.samples) - 2400]:
+                del self.samples[k]
+
+    def avg(self, end_s: int) -> Tuple[float, int]:
+        """(mean of the samples for seconds end_s-59 .. end_s, how many exist)."""
+        v = [self.samples[m] for m in range(end_s - self.AVG_S + 1, end_s + 1) if m in self.samples]
+        return (sum(v) / len(v) if v else NAN), len(v)
+
     def on_trade(self, exch_ts: int, px: float) -> None:
+        if self.rule == "avg60":
+            m_hi = exch_ts // NS_PER_S  # seconds m with m*1e9 <= exch_ts are final
+            if self.filled_to is None or m_hi > self.filled_to:
+                self._fill_to(m_hi)
+            self.last_px = px
         wid = window_id(exch_ts)
         if self.finalized.get(wid):
             return  # too late to count; recorded as is for audit
@@ -597,6 +630,9 @@ class StrikeTracker:
             rec[2], rec[3] = exch_ts, px
 
     def strike(self, wid: int) -> float:
+        if self.rule == "avg60":
+            a, n = self.avg(window_start_ns(wid) // NS_PER_S)
+            return a if n == self.AVG_S else NAN
         if self.rule == "open" or self.rule.startswith("round"):
             rec = self.w.get(wid)
             if rec is None:
@@ -615,6 +651,12 @@ class StrikeTracker:
         raise ValueError(self.rule)
 
     def on_time(self, now: int) -> None:
+        if self.rule == "avg60" and self.filled_to is not None:
+            # no trade for a while: the price as of each past second is still
+            # the last trade (after a grace for late prints)
+            m_hi = (now - self.grace_ns) // NS_PER_S
+            if m_hi > self.filled_to:
+                self._fill_to(m_hi)
         for wid in sorted(self.w):
             if self.finalized.get(wid):
                 continue
@@ -622,11 +664,16 @@ class StrikeTracker:
                 break
             rec = self.w[wid]
             k = self.strike(wid)
-            s_t = rec[3]
+            if self.rule == "avg60":
+                s_t, n = self.avg(window_end_ns(wid) // NS_PER_S)
+                if n < self.AVG_S:
+                    s_t = NAN
+            else:
+                s_t = rec[3]
             self.closes[wid] = s_t
             self.finalized[wid] = True
             y = int(s_t >= k) if self.tie_up else int(s_t > k)
-            if k == k:
+            if k == k and s_t == s_t:
                 self.out.append({"window_id": wid, "K_settle": k, "S_T": s_t, "y": y, "finalized_ts": now})
         for d in (self.closes, self.finalized):
             if len(d) > 4 * self.keep:
@@ -796,6 +843,25 @@ class MarketState:
         out["S"] = S
         out["last_trade"] = self.settle.last_trade_px
         out["logm"] = math.log(S / K) if S > 0 and K > 0 else NAN
+        out["tau_eff_s"] = NAN
+        if self.strikes.rule == "avg60":
+            # settlement = mean of the 60 one-second prices before T. Expected
+            # value: known samples + today's price for the rest; variance
+            # horizon of that mean (Brownian): tau - A + A/3 before the last
+            # minute; inside it, ((A-n)/A)^2 * (A-n)/3 for n known samples.
+            A = StrikeTracker.AVG_S
+            tau = out["tau_s"]
+            nk = 0
+            if tau > A:
+                out["tau_eff_s"] = tau - A + A / 3.0
+            else:
+                pk, nk = self.strikes.avg(window_end_ns(wid) // NS_PER_S)
+                r = A - nk
+                out["tau_eff_s"] = (r / A) ** 2 * r / 3.0
+                if nk and S > 0 and K > 0:
+                    e = (nk * pk + r * S) / A
+                    out["logm"] = math.log(e / K)
+            out["settle_known_frac"] = 0.0 if tau > A else nk / A
         if self.settle.tob_valid:
             out["half_spread_log"] = 0.5 * math.log(self.settle.ask / self.settle.bid)
         else:

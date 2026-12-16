@@ -47,7 +47,7 @@ META_COLS = {
     "ts", "window_id", "elapsed_s", "K", "S", "last_trade", "logm", "half_spread_log",
     "settle_book_age_s", "lead_book_age_s", "book_ok", "is_warmed_up", "n_rv",
     "rv_300", "rv_900", "rv_3600", "bpv_300", "bpv_900", "bpv_3600",
-    "medrv_300", "medrv_900", "medrv_3600", "iv_atm", "rr25", "tau_s",
+    "medrv_300", "medrv_900", "medrv_3600", "iv_atm", "rr25", "tau_s", "tau_eff_s",
 }
 LABEL_COLS = {"K_settle", "S_T", "y", "fwd_rv", "fwd_dmid_spr", "label_ok", "regime", "direction"}
 MONOTONE_UP = ("z", "logm_bps", "base_logit")
@@ -243,7 +243,11 @@ class FeatureBuilder:
     def transform(self, cols: Mapping[str, np.ndarray]) -> Dict[str, np.ndarray]:
         n = len(np.atleast_1d(cols["tau_s"]))
         P = self.prior
-        tau = np.maximum(_col(cols, "tau_s", n), P.tau_floor_s)
+        tau_t = np.maximum(_col(cols, "tau_s", n), P.tau_floor_s)  # clock time to settlement
+        # variance horizon: equals tau unless the contract settles on an
+        # average (Kalshi 'avg60'), whose effective horizon the engine computes
+        te = _col(cols, "tau_eff_s", n)
+        tau = np.where(np.isfinite(te), np.maximum(te, 0.05), tau_t)
         rate = self.har.predict_rate(cols, n)
         rate_har = rate.copy()
         iv = _col(cols, "iv_atm", n)
@@ -270,8 +274,8 @@ class FeatureBuilder:
             "base_logit": logit(p_base),
             "z": logm / sd,
             "logm_bps": logm * 1e4,
-            "log_tau": np.log(tau),
-            "tau_bucket": np.digitize(tau, [60.0, 180.0, 420.0]).astype(np.float64),
+            "log_tau": np.log(tau_t),
+            "tau_bucket": np.digitize(tau_t, [60.0, 180.0, 420.0]).astype(np.float64),
             "sigma_ann_log": np.log(sig_ann),
             "sigma_rate": rate,
             "var_total": var_total,

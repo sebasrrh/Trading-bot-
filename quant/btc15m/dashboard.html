@@ -176,6 +176,13 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
     <details><summary>Show data</summary><div class="scroll" id="prob-table"></div></details>
   </div>
 
+  <div class="card hidden" id="paper-card" style="margin-top:12px">
+    <h2>Paper test vs Kalshi KXBTC15M</h2>
+    <div class="sub" id="paper-sub">Fake money. Read-only market data; no orders are ever sent.</div>
+    <div class="grid tiles" id="paper-tiles" style="margin:10px 0 0"></div>
+    <details><summary>Rules (fixed for the whole test)</summary><div class="scroll" id="paper-rules"></div></details>
+  </div>
+
   <div class="grid two">
     <div class="card">
       <h2>BTC price vs strike</h2>
@@ -185,7 +192,8 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; background: va
     </div>
     <div class="card">
       <h2>Paper bankroll</h2>
-      <div class="sub">Simulated account; no real orders are ever sent</div>
+      <div class="sub">Model vs the simple formula betting under the same rules; no real orders are ever sent</div>
+      <div class="legend" id="bank-legend"></div>
       <div class="chart" id="bank-chart"></div>
       <details><summary>Show data</summary><div class="scroll" id="bank-table"></div></details>
     </div>
@@ -234,14 +242,16 @@ const ICON = {
 const status = (kind, text) => `<span class="status">${ICON[kind]}<span>${esc(text)}</span></span>`;
 
 const REASONS = {
-  warming_up: "Warming up (needs 15 min of data)", model_feed_mismatch: "Model needs perp data this feed lacks", stale_spot: "Spot feed stale", stale_perp: "Perp feed stale",
+  warming_up: "Warming up (needs 15 min of data)", model_feed_mismatch: "Model needs perp data this feed lacks",
+  contract_mismatch: "Model not trained for the Kalshi contract", stale_spot: "Spot feed stale", stale_perp: "Perp feed stale",
   clock_skew_spot: "Spot clock skew", clock_skew_perp: "Perp clock skew", book_resync: "Order book resyncing",
   data_loss: "Recent data loss", disconnected_spot: "Spot disconnected", disconnected_perp: "Perp disconnected",
   nan_features: "Too many missing inputs", latency_budget: "Scoring too slow", score_lag: "Scoring behind",
   non_finite_prob: "No probability yet",
 };
 const ACTION = { buy_yes: "Buy YES", buy_no: "Buy NO", abstain: "Abstain" };
-const WHY = { safe_mode: "safe mode is on", no_quote: "no market price to compare against", tau_gate: "too close to (or too far from) settlement",
+const WHY = { no_depth: "no contracts resting at that price", stake_below_one_contract: "stake below one contract",
+  safe_mode: "safe mode is on", no_quote: "no market price to compare against", tau_gate: "too close to (or too far from) settlement",
   daily_dd_halt: "daily loss limit hit", window_cap: "already positioned this window", edge_below_threshold: "edge too small after costs", edge: "edge above threshold" };
 
 // ---------- line chart ----------
@@ -257,7 +267,7 @@ function lineChart(host, { series, xDomain, yDomain, yFmt, xFmt, refs = [], heig
   let [x0, x1] = xDomain || [Math.min(...all.map((p) => p[0])), Math.max(...all.map((p) => p[0]))];
   if (x1 <= x0) x1 = x0 + 1;
   let [y0, y1] = yDomain || (() => { const ys = all.map((p) => p[1]).concat(refs.map((r) => r.y).filter(fin));
-    let lo = Math.min(...ys), hi = Math.max(...ys); const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.001 || 1; return [lo - pad, hi + pad]; })();
+    let lo = Math.min(...ys), hi = Math.max(...ys); const pad = (hi - lo) * 0.08 || Math.abs(hi) * 0.005 || 1; return [lo - pad, hi + pad]; })();
   const X = (x) => m.l + (x - x0) / (x1 - x0) * (W - m.l - m.r);
   const Y = (y) => m.t + (1 - (y - y0) / (y1 - y0)) * (H - m.t - m.b);
   const ax = el("g", { class: "axis" }, svg);
@@ -358,6 +368,8 @@ function renderSource(s) {
       (v.last_error ? ` Last error: <code>${esc(v.last_error)}</code>` : " Connecting…")]);
   }
   if (ph.kind === "stale") b.push(["critical", `<b>Feed stale:</b> no message from ${esc(src.label || "the exchange")} for ${(s.tick.age_ms / 1000).toFixed(1)} s. Safe mode until it recovers.`]);
+  if (s.contract_mismatch) b.push(["warning", "<b>Model / contract mismatch.</b> This model was not trained for the Kalshi contract (60-second average strike and settlement), so it does not bet; the formula benchmark still does. Train one: <code>python -m btc15m.validation_ev --preset kalshi_spot --out artifacts_kalshi</code>, then restart."]);
+  if (s.kalshi && !s.kalshi.connected && s.mode !== "offline") b.push(["critical", `<b>No Kalshi prices.</b> Paper bets are paused (nothing to bet against). ${s.kalshi.last_error ? "Last error: <code>" + esc(s.kalshi.last_error) + "</code>" : "Connecting…"}`]);
   if (s.model_feed_mismatch) b.push(["warning", "<b>Model / feed mismatch.</b> This model was trained with a Binance perp venue this feed does not have, so the headline uses the simple formula and the bot stays in safe mode. Train a spot-only model: <code>python -m btc15m.validation_ev --preset synthetic_spot --out artifacts_spot</code>, then restart."]);
   $("banners").innerHTML = b.map(([k, h]) => `<div class="banner ${k === "critical" ? "critical" : ""}">${ICON[k]}<div>${h}</div></div>`).join("");
   return ph;
@@ -402,6 +414,10 @@ function renderLive() {
   $("t-action").textContent = ACTION[c.action] || "—";
   const edgeTxt = fin(c.edge) ? ` · edge ${(c.edge * 100).toFixed(1)} pts` : "";
   $("t-action-note").textContent = (c.action && c.action !== "abstain" ? `stake ${pct(c.frac, 2)} of bankroll` : (WHY[c.reason] || c.reason || "—")) + edgeTxt;
+  if (c.action && c.action !== "abstain" && fin(c.contracts) && s.kalshi) {
+    const px = c.action === "buy_yes" ? c.mkt_ask : 1 - c.mkt_bid;
+    $("t-action-note").textContent = `${c.contracts} contracts at ${num(px * 100, 0)}¢ · edge ${(c.edge * 100).toFixed(1)} pts after fees`;
+  }
   const reasons = c.safe_reasons || [];
   if (s.mode === "offline") $("t-status").innerHTML = status("warning", "Bot not running");
   else if (noData || !c.ts) $("t-status").innerHTML = status("critical", "WAITING FOR LIVE FEED / SAFE MODE");
@@ -423,7 +439,7 @@ function renderLive() {
   const ps = [
     ...(s.model_feed_mismatch ? [] : [{ name: "Model (calibrated)", color: C1, points: pts("p_cal"), label: (v) => "Model " + pct(v, 0) }]),
     { name: "Simple formula", color: C2, points: pts("p_base"), label: (v) => "Formula " + pct(v, 0) },
-    { name: "Market quote (mid)", color: C3, points: pts("p_mkt"), dash: "5 3", label: (v) => "Market " + pct(v, 0) },
+    { name: s.quote_source === "kalshi" ? "Kalshi YES (mid)" : "Market quote (mid)", color: C3, points: pts("p_mkt"), dash: "5 3", label: (v) => (s.quote_source === "kalshi" ? "Kalshi " : "Market ") + pct(v, 0) },
   ];
   legend($("prob-legend"), ps);
   const xd = range === "window" && fin(wid) ? [wid * 900 * NS, (wid + 1) * 900 * NS] : null;
@@ -444,10 +460,13 @@ function renderLive() {
   table($("price-table"), [{ h: "Time (UTC)", f: (r) => utc(r.ts) }, { h: "Price", num: 1, f: (r) => "$" + num(r.S) }, { h: "Strike", num: 1, f: (r) => "$" + num(r.K) }], H.slice(-30).reverse());
 
   // bankroll
-  const bankS = [{ name: "Bankroll", color: C1, points: H.map((h) => [h.ts, h.bankroll]), label: (v) => "$" + num(v, 0) }];
+  const bankS = [{ name: "Model", color: C1, points: H.map((h) => [h.ts, h.bankroll]), label: (v) => "Model $" + num(v, 0) }];
+  if (H.some((h) => fin(h.bankroll_base))) bankS.push({ name: "Simple formula", color: C2, points: H.map((h) => [h.ts, h.bankroll_base]), label: (v) => "Formula $" + num(v, 0) });
+  legend($("bank-legend"), bankS.length > 1 ? bankS : []);
   lineChart($("bank-chart"), { series: bankS, refs: fin(s.initial_bankroll) ? [{ y: s.initial_bankroll, label: "Start", labelY: s.initial_bankroll }] : [],
     yFmt: (v, tip) => "$" + num(v, tip ? 2 : 0), xFmt: (x, tip) => utc(x, tip), height: 220 });
-  table($("bank-table"), [{ h: "Time (UTC)", f: (r) => utc(r.ts) }, { h: "Bankroll", num: 1, f: (r) => "$" + num(r.bankroll) }], H.slice(-30).reverse());
+  table($("bank-table"), [{ h: "Time (UTC)", f: (r) => utc(r.ts) }, { h: "Model", num: 1, f: (r) => "$" + num(r.bankroll) }, { h: "Formula", num: 1, f: (r) => "$" + num(r.bankroll_base) }], H.slice(-30).reverse());
+  renderPaper(s);
 
   // health
   const h = s.health || {};
@@ -461,10 +480,12 @@ function renderLive() {
     { h: "Last msg", num: 1, f: (r) => fin(r.age_ms) ? (r.age_ms < 1000 ? r.age_ms.toFixed(0) + " ms" : (r.age_ms / 1000).toFixed(1) + " s") : "—" },
     { h: "Clock skew", num: 1, f: (r) => fin(r.skew_ms) ? r.skew_ms.toFixed(0) + " ms" : "—" },
     { h: "Messages", num: 1, f: (r) => fin(r.msgs) ? r.msgs.toLocaleString() : "—" },
-    { h: "Order book", f: (r) => r.book_ok === null ? "n/a (top of book only)" : (r.book_ok ? status("good", "In sync") : status("warning", "Resyncing")) },
+    { h: "Order book", f: (r) => r.book_ok === null ? "top of book" : (r.book_ok ? status("good", "In sync") : status("warning", "Resyncing")) },
     { h: "Gaps / resyncs", num: 1, f: (r) => r.gaps == null ? "—" : `${r.gaps} / ${r.resyncs}` },
     { h: "Reconnects", num: 1, f: (r) => r.reconnects ?? "—" },
-  ], v);
+  ], v.concat(s.kalshi ? [{ name: "kalshi " + (s.kalshi.ticker || "(no open market)"), connected: s.kalshi.connected, age_ms: s.kalshi.age_ms,
+       skew_ms: null, msgs: null, book_ok: null, gaps: null, reconnects: s.kalshi.errors }] : []));
+  if (s.kalshi && fin(s.kalshi.yes_bid)) $("health-sub").textContent += ` · Kalshi YES ${num(s.kalshi.yes_bid * 100, 0)}¢ × ${num(s.kalshi.yes_bid_size, 0)} / ${num(s.kalshi.yes_ask * 100, 0)}¢ × ${num(s.kalshi.yes_ask_size, 0)} (request ${num(s.kalshi.request_ms, 0)} ms)`;
 
   // settlements
   const ls = s.live_scores || {};
@@ -472,10 +493,37 @@ function renderLive() {
   table($("settle-table"), [
     { h: "Settled (UTC)", f: (r) => utc((r.window_id + 1) * 900 * NS, false) },
     { h: "Strike", num: 1, f: (r) => "$" + num(r.K_settle) }, { h: "Close", num: 1, f: (r) => "$" + num(r.S_T) },
-    { h: "Outcome", f: (r) => r.y ? "Up (≥ strike)" : "Down" },
+    { h: s.kalshi ? "Ours (Coinbase)" : "Outcome", f: (r) => !fin(r.y) ? "—" : (r.y ? "Up" : "Down") },
+    ...(s.kalshi ? [{ h: "Kalshi official", f: (r) => r.y_official == null ? "—" : (r.y_official ? "Up" : "Down") + (r.agree === 0 ? " (differs)" : "") }] : []),
     { h: "Brier model", num: 1, f: (r) => num(r.brier_cal, 3) }, { h: "Brier formula", num: 1, f: (r) => num(r.brier_base, 3) },
-    { h: "Paper P&L", num: 1, cls: (r) => fin(r.pnl) && r.pnl > 0 ? "good-t" : fin(r.pnl) && r.pnl < 0 ? "bad-t" : "", f: (r) => fin(r.pnl) ? (r.pnl >= 0 ? "+$" : "−$") + num(Math.abs(r.pnl)) : "—" },
+    ...(s.kalshi ? [{ h: "Brier Kalshi", num: 1, f: (r) => num(r.brier_mkt, 3) }] : []),
+    { h: "P&L model", num: 1, cls: (r) => moneyCls(r.pnl), f: (r) => money(r.pnl) },
+    ...(s.kalshi || (s.settled || []).some((r) => r.pnl_base != null) ? [{ h: "P&L formula", num: 1, cls: (r) => moneyCls(r.pnl_base), f: (r) => money(r.pnl_base) }] : []),
   ], (s.settled || []).slice(0, 12));
+}
+
+function money(v) { return fin(v) ? (v >= 0 ? "+$" : "−$") + num(Math.abs(v)) : "—"; }
+function moneyCls(v) { return fin(v) && v > 0 ? "good-t" : fin(v) && v < 0 ? "bad-t" : ""; }
+
+function renderPaper(s) {
+  const card = $("paper-card");
+  if (!s.kalshi || !s.paper) { card.classList.add("hidden"); return; }
+  card.classList.remove("hidden");
+  const p = s.paper, ls = s.live_scores || {}, init = s.initial_bankroll || 1000;
+  const tile = (label, value, note) => `<div class="card tile"><div class="label">${esc(label)}</div><div class="value" style="font-size:22px">${value}</div><div class="note">${note}</div></div>`;
+  const ret = (b) => fin(b) ? `<span class="${moneyCls(b - init)}">${(b - init >= 0 ? "+" : "")}${((b / init - 1) * 100).toFixed(2)}%</span>` : "—";
+  const agree = ls.n_official ? `${ls.n_agree}/${ls.n_official} (${pct(ls.n_agree / ls.n_official, 0)})` : "—";
+  const bm = ls.n_mkt ? `model ${num(ls.brier_cal_m / ls.n_mkt, 4)} · formula ${num(ls.brier_base_m / ls.n_mkt, 4)} · Kalshi ${num(ls.brier_mkt / ls.n_mkt, 4)}` : "after the first official result";
+  $("paper-tiles").innerHTML = [
+    tile("Model paper P&L", money(p.model - init), `${ret(p.model)} · ${ls.fills || 0} bets · max drawdown ${pct(p.max_dd_model, 1)}`),
+    tile("Formula paper P&L (benchmark)", money(p.formula - init), `${ret(p.formula)} · ${ls.fills_base || 0} bets · max drawdown ${pct(p.max_dd_formula, 1)}`),
+    tile("Open / awaiting Kalshi result", `${p.open_model} / ${p.awaiting_official}`, "positions settle only on Kalshi's official outcome"),
+    tile("Our outcome = Kalshi's", agree, "Coinbase 60 s average vs CF Benchmarks BRTI"),
+    tile("Brier on quoted snapshots", ls.n_mkt ? (ls.brier_cal_m < ls.brier_mkt ? status("good", "Model beats Kalshi") : status("warning", "Kalshi beats model")) : "—", bm),
+  ].join("");
+  const r = p.rules || {};
+  $("paper-rules").innerHTML = `<table><tbody>${Object.entries(r).map(([k, v]) => `<tr><td>${esc(k)}</td><td class="num">${esc(String(v))}</td></tr>`).join("")}</tbody></table>`;
+  $("paper-sub").textContent = `Fake money ($${num(init, 0)} start). Read-only market data from ${s.kalshi.base || "Kalshi"}; no orders are ever sent.` + (p.halted ? " Daily loss limit hit: no new bets today." : "");
 }
 
 // ---------- research tab ----------

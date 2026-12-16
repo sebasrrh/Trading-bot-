@@ -128,6 +128,9 @@ class LiveConfig:
     dashboard: bool = True
     dashboard_every_s: float = 1.0
     out_dir: str = "live_out"
+    #: keep the paper account in out_dir/paper_state.json across restarts
+    persist_paper: bool = False
+    reset_paper: bool = False
 
 
 def adapt_engine_config(model_cfg: dict, spec: FeedSpec):
@@ -163,7 +166,21 @@ class LiveEngine:
         self.model_feed_mismatch = model_feed_mismatch
         self.state = MarketState(self.ecfg)
         self.sched = SnapshotScheduler(lcfg.cadence_s)
+        self.dcfg = dcfg
         self.decision = DecisionEngine(dcfg)
+        # shadow strategy: the simple formula (p_base) betting under the same
+        # rules against the same quotes — the benchmark the model must beat
+        self.shadow = DecisionEngine(dcfg)
+        # with Kalshi quotes, paper positions settle on Kalshi's official result
+        self.official = getattr(quotes, "name", "") == "kalshi"
+        if self.official:
+            quotes.on_result = self.on_official_result
+        self.contract_mismatch = self.official and self.ecfg.strike_rule != "avg60"
+        self.pending_settle: Dict[int, dict] = {}
+        self.official_y: Dict[int, tuple] = {}
+        self.paper_path = os.path.join(lcfg.out_dir, "paper_state.json")
+        self.fills_path = os.path.join(lcfg.out_dir, "paper_fills.jsonl")
+        self.model_path = ""
         self.rec = recorder or Recorder(lcfg.out_dir)
         self.q: asyncio.Queue = asyncio.Queue(maxsize=lcfg.queue_max)
         self.stop = asyncio.Event()
@@ -176,7 +193,9 @@ class LiveEngine:
         self.parse_errors = 0
         self.last_row: Optional[dict] = None
         self.window_preds: Dict[int, List[tuple]] = {}
-        self.live_scores = {"n": 0, "brier_base": 0.0, "brier_cal": 0.0, "ll_base": 0.0, "ll_cal": 0.0}
+        self.live_scores = {"n": 0, "brier_base": 0.0, "brier_cal": 0.0, "ll_base": 0.0, "ll_cal": 0.0,
+                            "n_mkt": 0, "brier_mkt": 0.0, "brier_cal_m": 0.0, "brier_base_m": 0.0,
+                            "n_official": 0, "n_agree": 0, "pnl": 0.0, "pnl_base": 0.0, "fills": 0, "fills_base": 0}
         self.settled: Deque[dict] = deque(maxlen=50)
         self.history: Deque[dict] = deque(maxlen=7200)  # compact rows for the web dashboard
         self.n_scored = 0
@@ -251,6 +270,8 @@ class LiveEngine:
             r.append("nan_features")
         if self.model_feed_mismatch:
             r.append("model_feed_mismatch")
+        if self.contract_mismatch:
+            r.append("contract_mismatch")
         if lat_ms > L.latency_budget_ms:
             r.append("latency_budget")
         if score_lag_ms > L.max_score_lag_ms:
@@ -281,8 +302,22 @@ class LiveEngine:
             reasons.append("non_finite_prob")
         q = self.quotes.quote(snap, pv)
         bid, ask = q if q is not None else (math.nan, math.nan)
-        dec = self.decision.decide(pv.get("p_cal", math.nan), bid, ask, snap["tau_s"], int(snap["window_id"]), t, safe_mode=bool(reasons))
-        self.decision.fill(dec, int(snap["window_id"]), t, pv.get("p_cal", math.nan))
+        bsz, asz = self.quotes.sizes(snap) if q is not None and hasattr(self.quotes, "sizes") else (math.nan, math.nan)
+        wid = int(snap["window_id"])
+        dec = self.decision.decide(pv.get("p_cal", math.nan), bid, ask, snap["tau_s"], wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz)
+        self.decision.fill(dec, wid, t, pv.get("p_cal", math.nan))
+        # the formula benchmark is not blocked by model-only safe-mode reasons
+        sh_reasons = [x for x in reasons if x not in ("model_feed_mismatch", "nan_features", "non_finite_prob")]
+        dec_b = self.shadow.decide(pv.get("p_base", math.nan), bid, ask, snap["tau_s"], wid, t, safe_mode=bool(sh_reasons), bid_size=bsz, ask_size=asz)
+        self.shadow.fill(dec_b, wid, t, pv.get("p_base", math.nan))
+        for strat, d, pp in (("model", dec, pv.get("p_cal")), ("formula", dec_b, pv.get("p_base"))):
+            if d.action != "abstain":
+                self._log_fill({"kind": "fill", "strategy": strat, "ts": t, "window_id": wid, "side": d.action,
+                                "contracts": d.contracts, "cost": d.cost, "edge": d.edge, "p": pp, "mkt_bid": bid,
+                                "mkt_ask": ask, "bid_size": bsz, "ask_size": asz, "tau_s": snap["tau_s"],
+                                "ticker": (getattr(self.quotes, "book", None) or {}).get("ticker")})
+                self.live_scores["fills" if strat == "model" else "fills_base"] += 1
+                self.save_paper()
         row = dict(snap)
         row.update({k: v for k, v in pv.items()})
         row.update({
@@ -290,6 +325,8 @@ class LiveEngine:
             "frac": dec.frac, "contracts": dec.contracts, "ev": dec.ev, "bankroll": self.decision.bankroll,
             "safe_mode": bool(reasons), "safe_reasons": ",".join(reasons), "infer_ms": lat_ms,
             "score_lag_ms": score_lag_ms, "nan_frac": nan_frac, "queue_depth": self.q.qsize(), "dropped": self.dropped,
+            "mkt_bid_size": bsz, "mkt_ask_size": asz, "action_base": dec_b.action, "contracts_base": dec_b.contracts,
+            "bankroll_base": self.shadow.bankroll,
         })
         self.rec.scored(row)
         self.last_row = row
@@ -298,32 +335,154 @@ class LiveEngine:
             "ts": t, "window_id": int(snap["window_id"]), "p_base": pv.get("p_base"), "p_cal": pv.get("p_cal"),
             "p_linear": pv.get("p_linear"), "p_mkt": p_mkt, "S": snap["S"], "K": snap["K"],
             "bankroll": self.decision.bankroll, "safe_mode": bool(reasons), "action": dec.action,
-            "warm": int(snap.get("is_warmed_up", 0) >= 1),
+            "warm": int(snap.get("is_warmed_up", 0) >= 1), "bankroll_base": self.shadow.bankroll,
         })
         self.n_scored += 1
         if snap.get("is_warmed_up", 0) >= 1 and math.isfinite(pv.get("p_cal", math.nan)):
-            self.window_preds.setdefault(int(snap["window_id"]), []).append((pv["p_base"], pv["p_cal"]))
-            if len(self.window_preds) > 6:
+            self.window_preds.setdefault(int(snap["window_id"]), []).append((pv["p_base"], pv["p_cal"], p_mkt))
+            if len(self.window_preds) > (40 if self.official else 6):
                 self.window_preds.pop(min(self.window_preds))
 
     def _on_settlement(self, s: dict) -> None:
-        wid, y = int(s["window_id"]), int(s["y"])
+        """The engine's own (proxy) settlement of a window. With Kalshi quotes
+        it waits for the official result; otherwise it settles right away."""
+        wid = int(s["window_id"])
+        if not self.official:
+            return self._finalize(wid, s, int(s["y"]), None)
+        self.pending_settle[wid] = s
+        if wid in self.official_y:
+            y_off, raw = self.official_y.pop(wid)
+            self._finalize(wid, s, y_off if y_off >= 0 else int(s["y"]), (y_off, raw))
+
+    def on_official_result(self, wid: int, y_off: int, raw: dict) -> None:
+        """Kalshi's result for a window (y_off = -1: none after the give-up time)."""
+        s = self.pending_settle.get(wid)
+        if s is not None:
+            return self._finalize(wid, s, y_off if y_off >= 0 else int(s["y"]), (y_off, raw))
+        if wid in self.decision.open or wid in self.shadow.open or y_off < 0:
+            # e.g. positions restored after a restart: settle without the proxy record
+            s = {"window_id": wid, "K_settle": math.nan, "S_T": math.nan, "y": math.nan, "finalized_ts": self.clock.now_ns()}
+            if y_off >= 0:
+                return self._finalize(wid, s, y_off, (y_off, raw))
+            return
+        self.official_y[wid] = (y_off, raw)
+        for w in sorted(self.official_y)[:-50]:
+            self.official_y.pop(w, None)
+
+    def _finalize(self, wid: int, s: dict, y: int, official: Optional[tuple]) -> None:
+        self.pending_settle.pop(wid, None)
         preds = self.window_preds.pop(wid, [])
-        pnl = self.decision.settle(wid, y, int(s["finalized_ts"]))
-        row = dict(s, n_preds=len(preds), pnl=pnl, bankroll=self.decision.bankroll)
+        ts = int(s.get("finalized_ts") or self.clock.now_ns())
+        pnl = self.decision.settle(wid, y, ts)
+        pnl_b = self.shadow.settle(wid, y, ts)
+        row = dict(s, n_preds=len(preds), pnl=pnl, bankroll=self.decision.bankroll, pnl_base=pnl_b,
+                   bankroll_base=self.shadow.bankroll, y_settled=y)
+        ls = self.live_scores
+        ls["pnl"] += pnl
+        ls["pnl_base"] += pnl_b
+        if official is not None:
+            y_off, raw = official
+            row["y_official"] = y_off if y_off >= 0 else None
+            row["kalshi_ticker"] = raw.get("ticker")
+            fs = raw.get("floor_strike")
+            row["kalshi_strike"] = float(fs) if fs not in (None, "") else None
+            y_px = s.get("y")
+            if y_off >= 0 and y_px == y_px and y_px is not None:
+                row["agree"] = int(int(y_px) == y_off)
+                ls["n_official"] += 1
+                ls["n_agree"] += row["agree"]
         if preds:
             pb = np.clip(np.array([p[0] for p in preds]), 1e-9, 1 - 1e-9)
             pc = np.clip(np.array([p[1] for p in preds]), 1e-9, 1 - 1e-9)
             row["brier_base"] = float(np.mean((pb - y) ** 2))
             row["brier_cal"] = float(np.mean((pc - y) ** 2))
-            ls = self.live_scores
             ls["n"] += 1
             ls["brier_base"] += row["brier_base"]
             ls["brier_cal"] += row["brier_cal"]
             ls["ll_base"] += float(-np.mean(y * np.log(pb) + (1 - y) * np.log(1 - pb)))
             ls["ll_cal"] += float(-np.mean(y * np.log(pc) + (1 - y) * np.log(1 - pc)))
+            pm = np.array([p[2] for p in preds], dtype=float)
+            ok = np.isfinite(pm)
+            if ok.any():  # model vs market on the snapshots where the market quoted
+                row["brier_mkt"] = float(np.mean((pm[ok] - y) ** 2))
+                ls["n_mkt"] += 1
+                ls["brier_mkt"] += row["brier_mkt"]
+                ls["brier_cal_m"] += float(np.mean((pc[ok] - y) ** 2))
+                ls["brier_base_m"] += float(np.mean((pb[ok] - y) ** 2))
+        for strat, eng in (("model", self.decision), ("formula", self.shadow)):
+            for f in eng.fills:
+                if f.get("window_id") == wid and not f.get("_logged"):
+                    f["_logged"] = True
+                    self._log_fill({"kind": "settle", "strategy": strat, "window_id": wid, "side": f["side"], "contracts": f["k"],
+                                    "cost": f["cost"], "y": y, "pnl": f["pnl"], "y_official": row.get("y_official")})
+        for eng in (self.decision, self.shadow):
+            if len(eng.fills) > 2000:
+                del eng.fills[:-1000]
         self.rec.settlement(row)
         self.settled.append(row)
+        self.save_paper()
+
+    # ---- paper account persistence -------------------------------------------
+    def _log_fill(self, rec: dict) -> None:
+        if not self.lcfg.persist_paper:
+            return
+        try:
+            import json
+
+            with open(self.fills_path, "a") as f:
+                f.write(json.dumps({k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in rec.items()}) + "\n")
+        except OSError:
+            pass
+
+    def _paper_config(self) -> dict:
+        from dataclasses import asdict
+
+        if self.model_path and not getattr(self, "_model_sha", None):
+            import hashlib
+
+            try:
+                with open(self.model_path, "rb") as f:
+                    self._model_sha = hashlib.sha256(f.read()).hexdigest()[:16]
+            except OSError:
+                self._model_sha = "?"
+        model = f"{self.model_path} sha256:{getattr(self, '_model_sha', '')}" if self.model_path else ""
+        return {"decision": asdict(self.dcfg), "model": model, "quotes": getattr(self.quotes, "name", ""),
+                "strike_rule": self.ecfg.strike_rule}
+
+    def save_paper(self) -> None:
+        if not self.lcfg.persist_paper:
+            return
+        import json
+
+        st = {"config": self._paper_config(), "saved": fmt_ts(self.clock.now_ns()), "model": self.decision.to_state(),
+              "formula": self.shadow.to_state(), "live_scores": self.live_scores}
+        tmp = self.paper_path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(st, f)
+            os.replace(tmp, self.paper_path)
+        except OSError:
+            pass
+
+    def load_paper(self) -> str:
+        """Restore the paper account. Refuses to mix runs with different rules."""
+        import json
+
+        if not self.lcfg.persist_paper or not os.path.exists(self.paper_path):
+            return "new paper account"
+        if self.lcfg.reset_paper:
+            os.replace(self.paper_path, self.paper_path + f".reset-{int(time.time())}")
+            return "paper account reset (old state kept as paper_state.json.reset-*)"
+        with open(self.paper_path) as f:
+            st = json.load(f)
+        if st["config"] != self._paper_config():
+            raise SystemExit(
+                f"{self.paper_path} was created with different rules or model:\n  saved:   {st['config']}\n  now:     {self._paper_config()}\n"
+                "Changing the rules mid-test invalidates it. Use another --out directory for a new test, or --reset-paper.")
+        self.decision.load_state(st["model"])
+        self.shadow.load_state(st["formula"])
+        self.live_scores.update(st.get("live_scores", {}))
+        return f"paper account restored from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}"
 
     # ---- auxiliary tasks -----------------------------------------------------
     async def resync_loop(self) -> None:
@@ -419,7 +578,9 @@ class LiveEngine:
 
     def run_info(self) -> dict:
         return {"source": self.source, "source_label": self.source_label(), "engine_cfg": self.ecfg.to_dict(),
-                "model_feed_mismatch": self.model_feed_mismatch, "started": fmt_ts(self.clock.now_ns())}
+                "model_feed_mismatch": self.model_feed_mismatch, "contract_mismatch": self.contract_mismatch,
+                "quotes": getattr(self.quotes, "name", ""), "paper": self._paper_config(),
+                "started": fmt_ts(self.clock.now_ns())}
 
     # ---- orchestration -------------------------------------------------------
     def public_state(self) -> dict:
@@ -440,7 +601,8 @@ class LiveEngine:
         cur_keys = ("ts", "window_id", "tau_s", "K", "S", "z", "sigma_ann", "p_base", "p_cal", "p_raw", "p_linear",
                     "mkt_bid", "mkt_ask", "action", "reason", "edge", "frac", "contracts", "ev", "bankroll",
                     "safe_mode", "safe_reasons", "infer_ms", "score_lag_ms", "nan_frac", "is_warmed_up",
-                    "vol_pct", "perp_vpin", "spot_obi_l1", "perp_svi_300", "n_rv", "last_trade", "elapsed_s")
+                    "vol_pct", "perp_vpin", "spot_obi_l1", "perp_svi_300", "n_rv", "last_trade", "elapsed_s",
+                    "mkt_bid_size", "mkt_ask_size", "action_base", "contracts_base", "bankroll_base", "settle_known_frac")
         cur = {k: r.get(k) for k in cur_keys}
         if r:
             cur["window_end"] = window_end_ns(int(r["window_id"]))
@@ -452,6 +614,14 @@ class LiveEngine:
         return {
             "mode": "live", "now": now, "speed": self.clock.speed, "quote_source": self.quotes.name,
             "source": dict(self.source, display=self.source_label()), "model_feed_mismatch": self.model_feed_mismatch,
+            "contract_mismatch": self.contract_mismatch, "strike_rule": self.ecfg.strike_rule,
+            "kalshi": self.quotes.status(now) if self.official else None,
+            "paper": {"model": self.decision.bankroll, "formula": self.shadow.bankroll,
+                      "open_model": sum(len(v) for v in self.decision.open.values()),
+                      "open_formula": sum(len(v) for v in self.shadow.open.values()),
+                      "awaiting_official": len(self.pending_settle), "max_dd_model": self.decision.max_dd,
+                      "max_dd_formula": self.shadow.max_dd, "halted": self.decision.halted,
+                      "rules": self._paper_config()["decision"]},
             "warmup_needed": self.ecfg.warmup_min_rv_returns, "tick": self.tick(),
             "initial_bankroll": self.decision.cfg.initial_bankroll, "current": cur, "history": hist,
             "health": {
@@ -466,6 +636,9 @@ class LiveEngine:
 
     async def run(self, producers: list, rest, duration_s: Optional[float]) -> None:
         self.rest = rest
+        msg = self.load_paper()
+        if self.lcfg.persist_paper:
+            print(msg, flush=True)
         try:
             import json
 
@@ -482,6 +655,8 @@ class LiveEngine:
                  asyncio.create_task(self.oi_loop(), name="oi"),
                  asyncio.create_task(self.dashboard_loop(), name="dashboard")]
         prod_tasks = [asyncio.create_task(p.run(self.stop) if not isinstance(p, SimulatedExchange) else p.run(self.enqueue, self.stop), name=f"producer{i}") for i, p in enumerate(producers)]
+        if self.official:
+            prod_tasks.append(asyncio.create_task(self.quotes.run(self.stop), name="kalshi"))
         try:
             if duration_s:
                 await asyncio.wait_for(self.stop.wait(), timeout=duration_s)
@@ -498,6 +673,7 @@ class LiveEngine:
                 if t.get_name() != "recorder":
                     t.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+            self.save_paper()
             if self.web is not None:
                 await self.web.close()
 
@@ -545,10 +721,20 @@ def build_live(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig)
     spec = feed_spec(a.feed, getattr(a, "ws_url", None))
     clock = Clock()
     ecfg, mismatch = adapt_engine_config(model.engine_cfg, spec)
-    quotes = DiffusionProxyQuotes() if a.proxy_quotes else NoQuotes()
+    if a.quotes == "kalshi":
+        from .kalshi import DEFAULT_BASES, KalshiConfig, KalshiQuotes
+
+        quotes = KalshiQuotes(clock, None, KalshiConfig(bases=(a.kalshi_base,) if a.kalshi_base else DEFAULT_BASES))
+    elif a.quotes == "proxy" or a.proxy_quotes:
+        quotes = DiffusionProxyQuotes()
+    else:
+        quotes = NoQuotes()
     source = {"kind": "live", "feed": spec.name, "label": spec.label, "symbol": a.symbol or spec.symbol, "url": spec.ws_url}
-    eng = LiveEngine(model, lcfg, clock, quotes, DecisionConfig(edge_threshold=a.edge), Recorder(lcfg.out_dir),
+    dcfg = getattr(a, "dcfg", None) or DecisionConfig(edge_threshold=a.edge)
+    eng = LiveEngine(model, lcfg, clock, quotes, dcfg, Recorder(lcfg.out_dir),
                      engine_cfg=ecfg, source=source, model_feed_mismatch=mismatch)
+    if a.quotes == "kalshi":
+        quotes.rec = eng.rec  # record every Kalshi response raw
     producers, stats, rest = make_producers(spec, eng.enqueue, clock, a.symbol)
     eng.feed_stats = stats
     return eng, producers, rest
@@ -637,8 +823,11 @@ async def check_live(feed: str, seconds: float = 5.0, symbol: Optional[str] = No
     return 0
 
 
-def default_model_path(feed: str, sim: bool) -> str:
-    """Spot-only feeds prefer a spot-only model when one has been trained."""
+def default_model_path(feed: str, sim: bool, quotes: str = "none") -> str:
+    """Kalshi quotes want the avg60 (Kalshi contract) model; spot-only feeds a
+    spot-only model; otherwise the default research model."""
+    if not sim and quotes == "kalshi" and os.path.exists("artifacts_kalshi/model.pkl"):
+        return "artifacts_kalshi/model.pkl"
     if not sim and FEEDS[feed].venues == (SPOT,) and os.path.exists("artifacts_spot/model.pkl"):
         return "artifacts_spot/model.pkl"
     return "artifacts/model.pkl"
@@ -650,11 +839,16 @@ def main(argv=None) -> None:
     ap.add_argument("--feed", default="coinbase", choices=sorted(FEEDS), help="real-time source (default: coinbase, public, no key)")
     ap.add_argument("--check-live", action="store_true", help="connect to the real feed for a few seconds, print the live price and latency, exit")
     ap.add_argument("--check-seconds", type=float, default=5.0)
+    ap.add_argument("--check-kalshi", action="store_true", help="read the live Kalshi KXBTC15M market and its order book, exit")
+    ap.add_argument("--quotes", default="kalshi", choices=["kalshi", "none", "proxy"],
+                    help="market prices for paper bets: kalshi (KXBTC15M, read-only, default), none, proxy (demo only)")
+    ap.add_argument("--kalshi-base", default=None, help="override the Kalshi API base URL (testing)")
+    ap.add_argument("--reset-paper", action="store_true", help="start a new paper account in --out (keeps the old file)")
     ap.add_argument("--ws-url", default=None, help="override the WebSocket URL of --feed coinbase|bitstamp (testing against a local server)")
     ap.add_argument("--out", default="live_out")
     ap.add_argument("--duration", type=float, default=None, help="wall-clock seconds to run")
     ap.add_argument("--cadence", type=float, default=1.0)
-    ap.add_argument("--edge", type=float, default=0.03)
+    ap.add_argument("--edge", type=float, default=0.03, help="min edge after fees (the pre-registered Kalshi test uses 0.03)")
     ap.add_argument("--no-dashboard", action="store_true", help="disable the terminal dashboard")
     ap.add_argument("--web-port", type=int, default=8765, help="web dashboard port (0 disables)")
     ap.add_argument("--web-host", default="127.0.0.1")
@@ -669,9 +863,15 @@ def main(argv=None) -> None:
     a = ap.parse_args(argv)
     if a.check_live:
         sys.exit(asyncio.run(check_live(a.feed, a.check_seconds, a.symbol, a.ws_url)))
-    a.model = a.model or default_model_path(a.feed, a.sim)
+    if a.check_kalshi:
+        from .kalshi import DEFAULT_BASES, check_kalshi
+
+        sys.exit(asyncio.run(check_kalshi((a.kalshi_base,) if a.kalshi_base else DEFAULT_BASES)))
+    a.model = a.model or default_model_path(a.feed, a.sim, a.quotes)
     model = ProbabilityModel.load(a.model)
-    lcfg = LiveConfig(cadence_s=a.cadence, dashboard=not a.no_dashboard, out_dir=a.out)
+    kalshi_live = not a.sim and a.quotes == "kalshi"
+    lcfg = LiveConfig(cadence_s=a.cadence, dashboard=not a.no_dashboard, out_dir=a.out,
+                      persist_paper=kalshi_live, reset_paper=a.reset_paper)
     os.makedirs(a.out, exist_ok=True)
 
     async def _run():
@@ -679,7 +879,18 @@ def main(argv=None) -> None:
             print("SIMULATOR: synthetic prices (start near 60,000), not the real BTC price. Drop --sim for live data.")
             eng, prods, rest = build_sim(model, a, lcfg)
         else:
+            if kalshi_live:
+                from .validation_ev import kalshi_paper_config
+
+                a.dcfg = kalshi_paper_config(edge_threshold=a.edge)
             eng, prods, rest = build_live(model, a, lcfg)
+            eng.model_path = a.model
+            if eng.contract_mismatch:
+                print("note: this model was not trained for the Kalshi contract (60 s average strike / settlement);\n"
+                      "      it stays in SAFE MODE. Train one (about 5 min), then restart:\n"
+                      "        python -m btc15m.validation_ev --preset kalshi_spot --out artifacts_kalshi")
+            if kalshi_live:
+                print(f"paper bets vs Kalshi KXBTC15M (read-only, no orders, fake money). Rules: {eng.dcfg}")
             print(f"source: {eng.source_label()} ({a.ws_url or FEEDS[a.feed].ws_url})  model: {a.model}")
             if eng.model_feed_mismatch:
                 print("note: this model was trained with a Binance perp venue that this feed does not have. Its LightGBM\n"

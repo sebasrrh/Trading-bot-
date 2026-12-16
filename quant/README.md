@@ -24,7 +24,7 @@ quant/
     live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
-  tests/                  33 tests incl. live == replay bit-exact parity (Binance and Coinbase formats)
+  tests/                  42 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -82,11 +82,47 @@ python -m btc15m.validation_ev --recorded live_out --preset live_out/run_info.js
 
 The dashboard header always names the source: `LIVE: COINBASE BTC-USD`, `LIVE: BITSTAMP BTC-USD`, `SIMULATOR`, or `OFFLINE LOGS`. Until real ticks arrive it shows `WAITING FOR LIVE FEED / SAFE MODE` and no price or probability. While the engine warms up (about 15 minutes of real data) the probability reads `SAFE MODE`. The price tile updates on every tick, sent every 200 ms over the event stream.
 
+### Paper bets vs Kalshi (`KXBTC15M`)
+
+By default the live engine reads Kalshi's 15-minute BTC market (`KXBTC15M`) and places **paper bets with fake money** against its real quotes. It only reads public market data: no API key, no account and no orders, ever.
+
+Check the Kalshi connection (lists the open 15-minute markets, the strike, the YES bid/ask with size, and the last official results):
+
+```bash
+python -m btc15m.live_scorer --check-kalshi
+```
+
+Train the model for Kalshi's contract once (about 5 minutes). The live engine then picks up `artifacts_kalshi/model.pkl` by itself:
+
+```bash
+python -m btc15m.validation_ev --preset kalshi_spot --out artifacts_kalshi
+```
+
+Run it, then open <http://127.0.0.1:8765/>:
+
+```bash
+python -m btc15m.live_scorer
+```
+
+How the test works:
+
+- **Contract.** Kalshi settles on the CF Benchmarks BRTI: the strike is the 60-second average before the window opens and the result is the 60-second average before it closes. The `kalshi_spot` preset uses the same rule (`strike_rule = "avg60"`) on Coinbase prices as a proxy for the BRTI. The dashboard shows how often our outcome matches Kalshi's official one. If a model built for another rule is loaded, the bot shows a contract-mismatch banner and stays in safe mode.
+- **Fills.** Buys YES at the YES ask or NO at the NO ask (1 − YES bid), never more contracts than the visible size, in whole contracts, plus Kalshi's taker fee `ceil(0.07 · C · P · (1 − P))` rounded up to the cent per order, plus 0.5¢ slippage.
+- **Settlement.** Only on Kalshi's official result (`GET /markets/{ticker}`), never on our own price.
+- **Benchmark.** The same rules also bet on the simple formula (`p_base`). The model is only worth something if it beats the formula and Kalshi's own price (Brier on the same snapshots).
+- **Rules, fixed for the whole test:** $1,000 start, bet only with at least 3 points of edge after fees, quarter Kelly, at most 5 % of the bankroll per window, one entry per window, entries between 30 s and 870 s before close, stop for the day after a 10 % drawdown. Run it for 2 to 4 weeks without changing anything.
+
+The paper account is kept in `live_out/paper_state.json` and every fill in `live_out/paper_fills.jsonl`, so a restart continues the same test. If the rules or the model file change, the bot refuses to continue that account: use a new `--out` folder, or `--reset-paper` to start over. `--quotes proxy` uses our own synthetic quotes instead of Kalshi, `--quotes none` turns quotes off, and `--kalshi-base URL` points at another API host.
+
+All Kalshi responses are recorded with the price feed, so after 1 to 2 weeks you can retrain on real data with the command above that uses `--recorded live_out`.
+
+The `kalshi_spot` model is trained on synthetic data. On synthetic data its calibrated probability does not yet beat the simple formula for this contract, so treat early results as a test of the setup, not of the edge.
+
 ### Web dashboard
 
 The live engine serves a web dashboard while it runs. Open <http://127.0.0.1:8765/> in a browser.
 
-- **Live tab:** the calibrated probability, the time left to settlement, price vs strike, the paper decision and why, and safe-mode status. It also shows probability, price and bankroll charts, feed health, and settled windows with running Brier scores.
+- **Live tab:** the calibrated probability, the time left to settlement, price vs strike, the paper decision and why, and safe-mode status. It also shows the paper test vs Kalshi (model and formula P&L, agreement with Kalshi's official results, Brier vs Kalshi's price), probability, price and bankroll charts, feed health, and settled windows with running Brier scores.
 - **Research tab:** reads `artifacts/report.json` and shows out-of-sample accuracy, bootstrap confidence intervals, the calibration curve, results by market regime, the backtest and feature importance.
 
 Use `--web-port 0` to turn it off, `--web-port N` for another port, and `--report PATH` to point at a different research report. It binds to 127.0.0.1 only.

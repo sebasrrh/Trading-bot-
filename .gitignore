@@ -31,4 +31,5 @@ __pycache__/
 .pytest_cache/
 quant/artifacts/
 quant/artifacts_spot/
+quant/artifacts_kalshi/
 quant/live_out/

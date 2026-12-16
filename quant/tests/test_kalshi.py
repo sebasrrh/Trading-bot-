@@ -1,0 +1,210 @@
+"""Kalshi KXBTC15M paper trading: book parsing, fees, fills, the avg60
+contract rule, official-result settlement, persistence, and parity."""
+
+import asyncio
+import json
+import math
+
+import numpy as np
+import pytest
+
+from btc15m.core import NS_PER_S, SPOT, window_end_ns, window_id, window_start_ns
+from btc15m.data_pipeline import SyntheticConfig, generate_synthetic, load_recorded_events, replay
+from btc15m.kalshi import kalshi_fee, parse_market, parse_orderbook
+from btc15m.live_feed import FEEDS, SimClock, SimulatedExchange
+from btc15m.live_scorer import LiveConfig, LiveEngine, adapt_engine_config
+from btc15m.recorder import Recorder, load_scored
+from btc15m.state_engine import StrikeTracker, preset_config
+from btc15m.validation_ev import DecisionEngine, kalshi_paper_config
+from test_parity import _same, _StubModel
+
+
+def test_parse_orderbook_cents_and_dollars():
+    cents = {"orderbook": {"yes": [[40, 10], [44, 25]], "no": [[50, 7], [53, 12]]}}
+    b = parse_orderbook(cents)
+    assert (b["yes_bid"], b["yes_bid_size"]) == (0.44, 25) and b["yes_ask"] == pytest.approx(0.47) and b["yes_ask_size"] == 12
+    dollars = {"orderbook_fp": {"yes_dollars": [["0.4400", "25.00"]], "no_dollars": [["0.5300", "12.00"]]}}
+    b2 = parse_orderbook(dollars)
+    assert b2["yes_bid"] == 0.44 and b2["yes_ask"] == pytest.approx(0.47) and b2["yes_ask_size"] == 12.0
+    empty = parse_orderbook({"orderbook": {"yes": None, "no": [[60, 3]]}})
+    assert math.isnan(empty["yes_bid"]) and empty["yes_ask"] == pytest.approx(0.40)
+
+
+def test_parse_market():
+    m = parse_market({"ticker": "KXBTC15M-26DEC161600-00", "open_time": "2026-12-16T21:00:00Z",
+                      "close_time": "2026-12-16T21:15:00Z", "status": "active", "result": "", "floor_strike": 101234.5})
+    assert m.is_15m_window and m.close_ns == window_end_ns(m.window_id) and m.floor_strike == 101234.5
+
+
+def test_kalshi_fee_rounds_up_per_order():
+    assert kalshi_fee(0.50, 1) == 0.02  # 0.0175 -> 2c
+    assert kalshi_fee(0.50, 100) == 1.75
+    assert kalshi_fee(0.10, 3) == 0.02  # 0.0189 -> 2c
+    assert kalshi_fee(0.5, 0) == 0.0
+
+
+def test_kalshi_fills_whole_contracts_depth_and_fees():
+    eng = DecisionEngine(kalshi_paper_config())
+    ts = window_start_ns(2_000_000) + 100 * NS_PER_S
+    d = eng.decide(0.70, 0.48, 0.50, 600.0, 2_000_000, ts, ask_size=7.0, bid_size=50.0)
+    assert d.action == "buy_yes" and d.contracts == 7.0  # capped by the 7 contracts at the ask
+    px = 0.50 + 0.005
+    assert d.cost == pytest.approx(px + kalshi_fee(px, 7) / 7)
+    assert d.edge == pytest.approx(0.70 - d.cost)
+    # nothing resting at the touch => no fill
+    d0 = DecisionEngine(kalshi_paper_config()).decide(0.70, 0.48, 0.50, 600.0, 2_000_000, ts, ask_size=0.0, bid_size=5.0)
+    assert d0.action == "abstain" and d0.reason == "no_depth"
+    # NO side takes the YES bid's size
+    dn = DecisionEngine(kalshi_paper_config()).decide(0.20, 0.48, 0.50, 600.0, 2_000_000, ts, ask_size=50.0, bid_size=3.0)
+    assert dn.action == "buy_no" and dn.contracts == 3.0
+
+
+def test_paper_state_roundtrip():
+    a = DecisionEngine(kalshi_paper_config())
+    ts = window_start_ns(2_000_000) + 100 * NS_PER_S
+    a.fill(a.decide(0.7, 0.48, 0.5, 600, 2_000_000, ts, ask_size=5, bid_size=5), 2_000_000, ts, 0.7)
+    b = DecisionEngine(kalshi_paper_config())
+    b.load_state(json.loads(json.dumps(a.to_state())))
+    assert b.open == a.open and b.bankroll == a.bankroll
+    assert b.settle(2_000_000, 1, ts) == a.settle(2_000_000, 1, ts) > 0
+
+
+def test_avg60_strike_and_settlement():
+    st = StrikeTracker("avg60", True, 2.0)
+    W = window_start_ns(window_id(1_800_000_000 * NS_PER_S)) + 900 * NS_PER_S  # a window boundary
+    # one trade per second at price = second index (relative), during the minute before W
+    for i in range(-1000, 5):
+        st.on_trade(W + i * NS_PER_S + 500_000_000, 100.0 + i)
+    wid = window_id(W)
+    # sample at second m = last trade before m: trade at m-1+0.5 => price 100 + (m - W_s - 1)
+    expect = np.mean([100.0 + j - 1 for j in range(-59, 1)])
+    assert st.strike(wid) == pytest.approx(expect)
+    # the previous window's settlement average is this window's strike
+    st.on_time(W + 3 * NS_PER_S)
+    (rec,) = st.drain()
+    assert rec["window_id"] == wid - 1 and rec["S_T"] == pytest.approx(expect) and rec["K_settle"] == st.strike(wid - 1)
+    assert rec["y"] == 1  # rising prices
+    # no trades for a while: past seconds keep the last price (after the grace)
+    st2 = StrikeTracker("avg60", True, 2.0)
+    st2.on_trade(W - 200 * NS_PER_S, 50.0)
+    assert math.isnan(st2.strike(wid))
+    st2.on_time(W + 3 * NS_PER_S)
+    assert st2.strike(wid) == 50.0
+
+
+class _FakeKalshi:
+    """Quotes + official results like KalshiQuotes, without HTTP. The official
+    result is the opposite of the proxy for one window, to prove positions
+    settle on Kalshi's outcome."""
+
+    name = "kalshi"
+
+    def __init__(self, clock, flip_wid):
+        self.clock, self.flip_wid = clock, flip_wid
+        self.on_result = None
+        self.book = {"ticker": "KXBTC15M-TEST"}
+        self.proxy = {}
+
+    def quote(self, snap, pred):
+        return (0.40, 0.42)
+
+    def sizes(self, snap):
+        return (100.0, 100.0)
+
+    def status(self, now):
+        return {"ticker": "KXBTC15M-TEST"}
+
+    async def run(self, stop):
+        sent = set()
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            for wid, y in list(self.proxy.items()):
+                if wid not in sent:
+                    sent.add(wid)
+                    self.on_result(wid, 1 - y if wid == self.flip_wid else y, {"ticker": f"T{wid}", "floor_strike": 1.0})
+
+
+class _BullModel(_StubModel):
+    def predict(self, cols):
+        d = super().predict(cols)
+        d["p_cal"] = np.array([0.9])
+        d["p_base"] = np.array([0.5])
+        return d
+
+
+def test_kalshi_engine_official_settlement_and_parity(tmp_path):
+    cfg, _ = adapt_engine_config(preset_config("kalshi_spot").to_dict(), FEEDS["coinbase"])
+    assert cfg.strike_rule == "avg60"
+    model = _BullModel(cfg)
+    tape = generate_synthetic(SyntheticConfig(days=0.05, seed=8))
+    out = str(tmp_path / "live")
+
+    async def run():
+        clock = SimClock(int(tape.regime_ts[0]), speed=400.0)
+        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True)
+        first = window_id(int(tape.regime_ts[0]))
+        fk = _FakeKalshi(clock, flip_wid=first + 2)
+        eng = LiveEngine(model, lc, clock, fk, kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
+                         source={"kind": "live", "feed": "coinbase", "label": "COINBASE BTC-USD", "symbol": "BTC-USD"})
+        eng.model_path = ""
+        orig = eng._on_settlement
+
+        def spy(s):  # the fake exchange announces Kalshi's result once our proxy settles
+            fk.proxy[int(s["window_id"])] = int(s["y"])
+            orig(s)
+
+        eng._on_settlement = spy
+        sim = SimulatedExchange(tape, clock, fmt="coinbase")
+        eng.feed_stats = {SPOT: sim.stats[SPOT]}
+
+        async def stopper():
+            while not sim.done:
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.4)
+            eng.stop.set()
+
+        asyncio.get_running_loop().create_task(stopper())
+        await eng.run([sim], sim, duration_s=60)
+        return eng, fk
+
+    eng, fk = asyncio.run(run())
+    rows = [json.loads(x) for x in open(f"{out}/settlements.jsonl")]
+    traded = [r for r in rows if r.get("pnl")]
+    assert traded, "the bull model should have bought YES at 42c"
+    flip = [r for r in rows if r["window_id"] == fk.flip_wid]
+    assert flip and flip[0]["y_official"] == 1 - flip[0]["y"] and flip[0]["agree"] == 0
+    assert flip[0]["y_settled"] == flip[0]["y_official"]
+    for r in traded:  # every paper position settled on the official outcome
+        assert r["y_settled"] == r["y_official"]
+    fills = [json.loads(x) for x in open(f"{out}/paper_fills.jsonl")]
+    assert {f["kind"] for f in fills} == {"fill", "settle"} and all(f["contracts"] == int(f["contracts"]) for f in fills)
+    st = json.load(open(f"{out}/paper_state.json"))
+    assert st["model"]["bankroll"] == pytest.approx(eng.decision.bankroll)
+    ps = eng.public_state()
+    assert ps["paper"]["model"] == eng.decision.bankroll and ps["live_scores"]["n_official"] >= 2
+
+    # features: still live == replay (Kalshi records are in the raw log but never reach the state)
+    live = load_scored(out)
+    snaps, _ = replay(load_recorded_events(out), preset_config(f"{out}/run_info.json"), 1.0)
+    j = live.merge(snaps, on="ts", suffixes=("_live", "_rep"))
+    covered = live[live["ts"] <= snaps["ts"].max()]
+    assert len(j) == len(covered) == len(snaps) and (live["tau_eff_s"].notna()).all()
+    for c in snaps.columns:
+        if c != "ts":
+            assert _same(j[c + "_live"].astype(float), j[c + "_rep"]).all(), c
+
+
+def test_paper_state_refuses_changed_rules(tmp_path):
+    out = str(tmp_path)
+    cfg = preset_config("kalshi_spot")
+    clock = SimClock(10**18, 1.0)
+    mk = lambda dc: LiveEngine(_StubModel(cfg), LiveConfig(out_dir=out, persist_paper=True, dashboard=False), clock,
+                               _FakeKalshi(clock, -1), dc, Recorder(out), engine_cfg=cfg)
+    e1 = mk(kalshi_paper_config())
+    e1.decision.bankroll = 1234.0
+    e1.save_paper()
+    e2 = mk(kalshi_paper_config())
+    assert "restored" in e2.load_paper() and e2.decision.bankroll == 1234.0
+    e3 = mk(kalshi_paper_config(edge_threshold=0.01))
+    with pytest.raises(SystemExit):
+        e3.load_paper()
