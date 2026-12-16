@@ -25,3 +25,9 @@ test-results/
 
 # Agent tooling artifacts
 .swarm/
+
+# Python research package (quant/)
+__pycache__/
+.pytest_cache/
+quant/artifacts/
+quant/live_out/

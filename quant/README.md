@@ -1,0 +1,278 @@
+# btc15m — calibrated P(S_T ≥ K | 𝓕_t) for 15-minute BTC settlements
+
+A Python research and live (paper-only) inference system for the probability
+that BTC settles at or above a strike `K` at the next `:00 / :15 / :30 / :45`
+UTC boundary. It is self-contained under `quant/` and independent of the
+TypeScript dashboard. In keeping with the repo's non-goals (docs/00) there is
+**no order-routing layer**: the decision engine sizes *paper* positions only.
+
+There are no retail indicators (no RSI, MACD, Bollinger, MA crosses). Every
+signal estimates a quantity from microstructure, stochastic-volatility,
+point-process or cross-market pricing theory.
+
+```
+quant/
+  btc15m/
+    core.py               event schema, settlement clock
+    quant_indicators.py   incremental estimators + analytic digital fair value
+    state_engine.py       bounded market state: the ONLY feature implementation
+    data_pipeline.py      synthetic regime generator, replay, labelled dataset
+    models_calibration.py HAR-RV-CJ, Stoikov micro-price, LightGBM residual, calibrators
+    validation_ev.py      purged walk-forward CV, scoring rules, EV / Kelly backtest
+    live_feed.py          Binance WS producers, REST resync, normalisers, simulated exchange
+    recorder.py           async gzip/JSONL/Parquet capture + exact-order readers
+    live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, dashboard
+  tests/                  21 tests incl. live == replay bit-exact parity
+```
+
+## Quick start
+
+```bash
+cd quant && pip install -r requirements.txt
+```
+
+Research run: 8 synthetic days, purged walk-forward CV, scoring, backtest, and a final model. Takes about 5 minutes on 4 cores.
+
+```bash
+python -m btc15m.validation_ev --out artifacts
+```
+
+Live engine against the simulated Binance-format exchange (offline, 40× speed):
+
+```bash
+python -m btc15m.live_scorer --model artifacts/model.pkl --sim --sim-speed 40 --duration 120
+```
+
+Live engine against Binance spot + USDS-M perp (needs network access to the Binance hosts):
+
+```bash
+python -m btc15m.live_scorer --model artifacts/model.pkl --out live_out
+```
+
+Retrain from what the live engine recorded:
+
+```bash
+python -m btc15m.validation_ev --recorded live_out --preset binance --out artifacts_live
+```
+
+Tests:
+
+```bash
+python -m pytest -q tests
+```
+
+---
+
+## 1. Analytic fair value and the volatility anchor
+
+**Payoff.** The contract pays 1 if `S_T ≥ K`. `T` is the next 15-minute
+boundary and `τ = T − t` is in seconds. `S_T` is the settlement-venue
+15-minute candle close: the last trade with exchange time `< T`.
+`K` follows `strike_rule`: `open` (the candle open, which is the default),
+`prev_close`, or `round:<step>`.
+
+**Variance forecast: HAR-RV-CJ on a 5-second previous-tick grid.** Returns
+`r_i` are sampled from the settlement-venue mid. Over windows of 5 min, 15 min
+and 1 h the state engine keeps:
+
+| estimator | definition | robust to jumps |
+|---|---|---|
+| RV | Σ r_i² | no (estimates QV = IV + Σ J²) |
+| Bipower Variation | (π/2) Σ \|r_i\|\|r_{i−1}\| | yes |
+| MedRV | π/(6−4√3+π) Σ med(\|r_{i−1}\|,\|r_i\|,\|r_{i+1}\|)² | yes |
+| Jump | max(RV − BPV, 0) | — |
+
+Everything is kept as a variance rate per second. The forecast is a log-HAR
+with continuous (C = BPV) and jump components:
+
+```
+ln RV_{t,t+15m} = b0 + b1 ln C_5m + b2 ln C_15m + b3 ln C_1h + b4 ln(1 + J_15m/C_15m) + ε
+σ̂²_rate         = exp(x'b + s²_ε/2)                (log-normal bias correction)
+```
+
+It is fitted by ridge OLS on each training fold only. The target is forward
+15-minute realised variance, a label-side column that is never a feature. If a
+fresh short-dated ATM IV is available (`ImpliedVol` events), the forecast is
+blended: `σ² = w·IV² + (1−w)·σ̂²_HAR`.
+
+**Digital with drift, skew, smile and settlement noise.** With
+`V = σ̂² τ`, `η² = (half-spread)²` (the settlement print lands on the bid or
+the ask), `μτ = funding/8h · τ` (carry), and Gram–Charlier horizon skew
+`γ_τ = ½ γ̂_5s / √(τ/5s)` taken from realised skewness:
+
+```
+d2 = (ln(S/K) + μτ − V/2) / √(V + η²)
+p0 = Φ(d2) + φ(d2)·(γ_τ/6)·(d2² − 1) − φ(d1)·(∂σ/∂z)/σ
+```
+
+The last term is the smile correction. A digital is the negative strike
+derivative of a call, so `−vega·∂σ/∂K`. The slope comes from a 25-delta risk
+reversal under a sticky-z smile: `∂σ/∂z ≈ RR25/1.349`. The standardised
+moneyness is `z_t = ln(S_t/K)/(σ̂√τ)`. The reflection-principle (Brownian
+bridge) touch probability `2Φ(−|ln S/K|/σ̂√τ)` is used as a feature.
+`logit(p0)` is the LightGBM `init_score`, so the trees model the residual
+only.
+
+On synthetic data the prior alone is already well calibrated (ECE ≈ 0.015).
+
+## 2. Microstructure and flow state (incremental, zero-lookahead)
+
+All estimators live in `quant_indicators.py` and are composed per venue in
+`state_engine.VenueState`:
+
+| block | estimator |
+|---|---|
+| Kyle's λ | EW regression of bar mid-return (bps) on bar signed notional ($M) at 2 s and 30 s bars. λ, R², t-stat; `λ_30s/λ_2s` is the permanent share of impact |
+| VPIN | equal-volume buckets with exact aggressor side (Binance `m` flag, Lee–Ready fallback), mean \|V_B−V_S\|/V over 50 buckets, empirical-CDF rank, volume-clock speed |
+| Intensity / Hawkes | exponential-kernel intensities at τ = 2 s, 30 s, 300 s (the Hawkes sum statistic), burst ratio λ_2s/λ_300s, buy/sell intensity imbalance, Fano-factor branching ratio `n̂ = 1 − 1/√F`, offline exp-kernel Hawkes MLE as a research diagnostic |
+| Book | L1 imbalance, 5-level and decay-weighted 10-level depth imbalance, weighted micro-price `I·a + (1−I)·b` with its dislocation from mid, Stoikov G¹(I,S) micro-price adjustment fitted per fold |
+| OFI | Cont–Kukanov–Stoikov e_n on every top-of-book change, summed over 5/30/120 s and normalised by EW top depth |
+| Trade sign | signed-notional imbalance over 10/60/300 s, Lee–Ready agreement, Amihud illiquidity (60 s bars), volume-weighted effective spread |
+| Cross-venue | perp−spot basis and its EW z-score, lead−lag return spreads `r_perp − r_spot` at 1/5/30 s, funding, mark premium, ΔOI over 5 minutes |
+| Regime | vol percentile (24 h minute history), vol decile, spread regime (per-fold quantiles), τ bucket |
+
+Composite, scale-free features carry the theory directly into probability
+space. For example, `z_flow = λ̂ · Q_60s / (σ̂√τ)` is the expected Kyle impact
+of recent flow in units of the remaining standard deviation.
+
+**Parity rules.** These are what make live features equal backtest features:
+
+1. **Only events mutate state.** Queries are pure. A snapshot at `t` depends
+   only on events with arrival time `< t`, and never on how often or when the
+   state was queried. A test asserts identical features at 1 s and 5 s cadence.
+2. **No running sums that expire by subtraction.** Rolling windows are
+   fixed-size rings or time buckets summed at query time, and EW estimators
+   decay multiplicatively. Memory is O(1) in uptime and there is no float
+   drift.
+3. **One snapshot definition.** `SnapshotScheduler` takes snapshots on an
+   epoch-aligned grid before applying the first message past each grid point.
+   That is a strict backward as-of join, shared by replay and live.
+   `data_pipeline.asof_join` (`merge_asof`, `allow_exact_matches=False`)
+   applies the same rule to external series.
+
+## 3. Residual model, regimes, calibration
+
+* **LightGBM** uses binary log-loss with `init_score = logit(p0)`. It is
+  monotone non-decreasing in `z`, `ln S/K` and the prior logit, and uses small
+  trees (7 leaves, large `min_data_in_leaf`).
+* **L2 logistic baseline** uses the prior logit as a fixed offset (`LinearOffsetLogit`).
+* **The effective sample is the number of windows, not snapshots.** Three
+  choices in `ProbabilityModel` follow from that. Each one was needed on this
+  data:
+  1. **Strike augmentation.** `S_T` is observed, so every strike's outcome is
+     known. Each training snapshot is replicated at strikes `z' ~ U(−2.5, 2.5)`.
+     This turns one bit per window into a sample of the terminal distribution,
+     and the trees can no longer memorise window identity.
+  2. **Reflection-symmetry augmentation.** Under `ln S → −ln S` every
+     direction-carrying feature flips sign and the outcome flips. Without
+     this, the trees learned the training period's *realised drift*
+     (calm-regime bias of +0.05 to +0.12), which is pure finite-sample noise.
+  3. **`feature_set='fast'`.** Slowly varying *levels* (Amihud, funding, OI,
+     λ levels, vol levels) act as window identifiers when there are a few
+     hundred labels. Their information enters through the prior (σ̂, carry,
+     skew) and through scale-free composites instead. Use `'all'` with months
+     of history.
+* **Out-of-fold calibration.** Inside each training fold the windows are
+  split in time into fit, early-stopping and calibration slices, with one
+  purged window between each. Isotonic, Platt, temperature and beta
+  (Kull et al. 2017) calibrators are fitted on the calibration slice using real
+  strikes plus their mirror images. All are reported, and drift is checked by
+  volatility regime, τ bucket and (on synthetic data) the true regime.
+
+## 4. Validation, scoring, execution
+
+* **`PurgedWalkForwardCV`.** Folds are blocks of whole windows, so one label
+  is never split. The window before each test block is purged, because the
+  HAR target looks 900 s ahead. Training is expanding, and there is an
+  optional embargoed post-test mode.
+* **Scores.** Brier with the Murphy decomposition `REL − RES + UNC`,
+  log-loss, ECE, AUC and sharpness. Improvement over the prior has a 95% CI
+  from a window-block bootstrap.
+* **`DecisionEngine`.** It is shared by the backtest and the live engine. YES
+  cost is `ask + slip + fee(ask)` and NO cost is `(1−bid) + slip + fee(1−bid)`.
+  The fee is `0.07·c(1−c)` per contract (taker-style), or flat. It abstains
+  when net edge is below the threshold, outside the τ gate, at the per-window
+  cap, or after a daily drawdown halt. It sizes with `α · f*`, where
+  `f* = (q − c)/(1 − c)`, capped per window.
+
+### Results on the synthetic market
+
+These come from the default run (`python -m btc15m.validation_ev`): 8 days,
+5 purged folds, 461 out-of-sample windows.
+
+| | log-loss | Brier | reliability | resolution | ECE | AUC |
+|---|---|---|---|---|---|---|
+| analytic prior `p0` | 0.4428 | 0.1500 | 0.0003 | 0.0993 | 0.015 | 0.864 |
+| naive market quote | 0.4540 | 0.1527 | 0.0003 | 0.0966 | 0.016 | 0.860 |
+| linear + offset | 0.4306 | 0.1454 | 0.0003 | 0.1040 | 0.014 | 0.872 |
+| LightGBM + temperature | 0.4356 | 0.1462 | 0.0005 | 0.1034 | 0.018 | 0.871 |
+
+Change in log-loss against the prior, with a window-bootstrap 95% CI:
+
+* linear: −0.0122 (−0.018, −0.007)
+* LightGBM: −0.0073 (−0.017, +0.002). Its CI includes 0 in this run; with 4 folds it was −0.0091 (−0.017, −0.002).
+
+By true regime, LightGBM log-loss moves from the prior's value to the
+model's:
+
+* informed flow: 0.307 → 0.257
+* liquidation/jump: 0.278 → 0.231
+* calm: 0.486 → 0.492, slightly worse
+
+With only about 460 training windows, the offset-logistic baseline is as good
+as or better than the trees. Expect that ranking to flip only with much
+longer histories.
+
+Hawkes MLE on the perp arrivals gives branching ratios of 0.25 (calm),
+0.22 (informed) and 0.53 (jump), against the generator's true values of 0.3,
+0.4 and 0.7. The fit runs on unpacked 1-second aggregates, so it is biased low.
+
+`report.json` holds the full tables. The synthetic market is a
+plumbing and identification test bed with known structure. The backtest
+quotes come from a deliberately naive market maker, so **the PnL numbers
+are not evidence of edge on a real venue**.
+
+## 5. Live engine
+
+```
+WS spot (aggTrade, depth@100ms) ─┐                      ┌─> Recorder: raw/…/venue.jsonl.gz,
+WS perp (aggTrade, bookTicker,   ├─> asyncio.Queue ──>  │   scored/*.jsonl + parquet, settlements.jsonl
+         markPrice@1s)           │   (RawMsg text +     Consumer ──> MarketState.on_event  (O(1), bounded)
+REST depth resync / OI poll ─────┘    arrival ns + seq)    └─> SnapshotScheduler.due(recv) → snapshot
+                                                                → model → EV/Kelly → safe-mode → log
+```
+
+* **Ingestion.** Producers read a frame, stamp arrival ns and a global
+  sequence number, and `put_nowait`. There is no JSON parsing on the socket
+  path. Reconnects use exponential backoff with full jitter, protocol pings,
+  and a no-data watchdog. Binance's 24-hour disconnect is handled as just
+  another reconnect. On queue overflow the message is dropped and counted, and
+  an in-band `Control('data_loss')` invalidates that venue's book. It is
+  recorded, so replay reproduces it.
+* **Book sync.** `DepthSynchronizer` implements the Binance rules: spot
+  `U ≤ L+1 ≤ u` then `U = u_prev+1`; futures `U ≤ L ≤ u` then `pu = u_prev`.
+  Any gap invalidates the book, buffers diffs and triggers a REST snapshot.
+* **Parity.** The live state is the same `MarketState` built from the
+  model artifact's own `EngineConfig`. `tests/test_parity.py` runs the live
+  engine against the simulated exchange with injected depth gaps and REST
+  resyncs, replays its recording, and asserts that every feature of every
+  snapshot is **bit-identical**.
+* **Warm-up.** The engine abstains until there are 15 minutes of 5 s
+  returns, valid books on both venues, fresh top-of-book and a known `K`.
+* **Safe mode.** It abstains (and still logs) on any of: warming up, stale
+  feed, clock skew, book resync, data loss in the last 30 s, a disconnected
+  producer, more than 35% NaN features, inference over budget (50 ms), or
+  scoring lag. The dashboard shows feed age, skew, gaps/resyncs, reconnects,
+  queue depth, p50/p99 inference latency, live Brier and log-loss on
+  settled windows, and paper PnL.
+* **p_mkt.** Live mode has no market quote by default (`NoQuotes`, which
+  abstains with `no_quote`). Plug a real binary or options venue into the
+  `quote(snap, pred)` interface. `--proxy-quotes` uses the naive diffusion
+  quote, for demos only.
+
+Caveats: the Binance code paths (URLs, message formats, sync rules) follow
+Binance's public docs, but they could not be exercised from this sandbox,
+which has no network route to Binance. Everything else was run end to end
+offline against the simulated exchange. A model trained on synthetic data uses
+synthetic scale constants (such as the VPIN bucket size), so record real data
+and retrain before reading anything into live probabilities.
