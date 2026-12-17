@@ -255,7 +255,7 @@ const REASONS = {
 const ACTION = { buy_yes: "Buy YES", buy_no: "Buy NO", abstain: "Abstain" };
 const WHY = { no_depth: "no contracts resting at that price", stake_below_one_contract: "stake below one contract",
   safe_mode: "safe mode is on", no_quote: "no market price to compare against", tau_gate: "too close to (or too far from) settlement",
-  daily_dd_halt: "daily loss limit hit", window_cap: "already positioned this window", edge_below_threshold: "edge too small after costs", edge: "edge above threshold" };
+  daily_dd_halt: "daily loss limit hit", window_cap: "already positioned this window", no_signal: "classifier says no", wrong_direction: "not its direction", edge_below_threshold: "edge too small after costs", edge: "edge above threshold" };
 
 // ---------- line chart ----------
 // series: [{name, color, points:[[x,y],...] (null y => gap), dash}]
@@ -525,6 +525,10 @@ function renderPaper(s) {
   $("paper-tiles").innerHTML = [
     tile("Model paper P&L", money(p.model - init), `${ret(p.model)} · ${ls.fills || 0} bets · max drawdown ${pct(p.max_dd_model, 1)}`),
     tile("Formula paper P&L (benchmark)", money(p.formula - init), `${ret(p.formula)} · ${ls.fills_base || 0} bets · max drawdown ${pct(p.max_dd_formula, 1)}`),
+    ...(p.ta ? [tile(`TA strategy P&L (${p.ta.h_min} min before close)`, money(p.ta.bankroll - init),
+      `${ret(p.ta.bankroll)} · ${ls.fills_ta || 0} bets · ${esc(p.ta.strategy)}` +
+      (p.ta.last && p.ta.last.window_id === (s.current || {}).window_id ? ` · this window: P(YES) ${pct(p.ta.last.p_yes, 1)}, ${esc(WHY[p.ta.last.reason] || p.ta.last.reason)}` : "") +
+      (p.ta.errors ? ` · candle errors ${p.ta.errors}` : ""))] : []),
     tile("Open / awaiting Kalshi result", `${p.open_model} / ${p.awaiting_official}`, "positions settle only on Kalshi's official outcome"),
     tile("Our outcome = Kalshi's", agree, "Coinbase 60 s average vs CF Benchmarks BRTI"),
     tile("Brier on quoted snapshots", ls.n_mkt ? (ls.brier_cal_m < ls.brier_mkt ? status("good", "Model beats Kalshi") : status("warning", "Kalshi beats model")) : "—", bm),
@@ -534,7 +538,7 @@ function renderPaper(s) {
   const ST = { open: () => "Open", won: () => status("good", "Won"), lost: () => status("critical", "Lost"), void: () => "No result (refunded)" };
   $("paper-bets").innerHTML = bets.length ? `<table><thead><tr><th>Time (UTC)</th><th>Market</th><th>Strategy</th><th>Bet</th>
     <th class="num">Contracts</th><th class="num">Price</th><th class="num">Staked</th><th class="num">Pays if it wins</th><th class="num">Edge</th><th>Result</th><th class="num">P&amp;L</th></tr></thead><tbody>${
-    bets.map((b) => `<tr><td>${utc(b.ts)}</td><td>${esc(b.ticker || b.window_id)}</td><td>${b.strategy === "model" ? "Model" : "Formula"}</td>
+    bets.map((b) => `<tr><td>${utc(b.ts)}</td><td>${esc(b.ticker || b.window_id)}</td><td>${{ model: "Model", formula: "Formula", ta: "TA" }[b.strategy] || esc(b.strategy)}</td>
       <td><b>${SIDE[b.side] || esc(b.side)}</b></td><td class="num">${num(b.contracts, 0)}</td><td class="num">${num(b.price * 100, 1)}¢</td>
       <td class="num">$${num(b.stake)}</td><td class="num">$${num(b.contracts, 2)}</td><td class="num">${fin(b.edge) ? (b.edge * 100).toFixed(1) + " pts" : "—"}</td>
       <td>${(ST[b.status] || (() => esc(b.status)))()}</td><td class="num ${moneyCls(b.pnl)}">${b.status === "open" ? "—" : money(b.pnl)}</td></tr>`).join("")

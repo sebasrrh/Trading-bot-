@@ -24,7 +24,7 @@ quant/
     live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
-  tests/                  45 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
+  tests/                  49 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -117,6 +117,22 @@ The dashboard lists every paper bet (YES or NO, contracts, price, amount staked,
 All Kalshi responses are recorded with the price feed, so after 1 to 2 weeks you can retrain on real data with the command above that uses `--recorded live_out`.
 
 The `kalshi_spot` model is trained on synthetic data. On synthetic data its calibrated probability does not yet beat the simple formula for this contract, so treat early results as a test of the setup, not of the edge.
+
+### Third paper strategy: technical-indicator classifiers (`ta_strategy.py`)
+
+An adaptation of Gaona, Rangel-Madariaga & Uribe (2026), "Intraday trading strategy selection under transaction costs with machine learning" (Front. Appl. Math. Stat. 12:1888767). It runs next to the model and the formula, with its own $1,000 paper account and the same betting rules, and bets at most once per window, only in its own minute before the close.
+
+- **From the paper:** 1-minute Coinbase candles and the paper's indicators (SMA 10, EMA 10, VWAP, MACD 12/26/9, Stochastic 14/3, MOM 1, ROC 1, Bollinger 20/2, RSI 14); Decision Tree, Random Forest and XGBoost with class weights; up and down targets, several horizons and training sizes; three walk-forward stages: preliminary selection by F-beta (beta = 0.1), Bayesian hyperparameter search (Optuna TPE + Hyperband), and a final rolling out-of-sample evaluation. It bets only when the classifier says 1 for its direction.
+- **Changed for a Kalshi contract:** the target is the contract outcome (YES wins = up, NO wins = down), and the horizon is the minutes left to the close (1, 3, 5, 10 or 14). The indicators are taken relative to the close, and two inputs the outcome needs are added: the distance to the strike, in bps and in units of 1-minute volatility. Stage 1 ranks configurations by F-beta minus that of a distance-only benchmark on the same rows, because near the close any model's precision rises for free. Its probability is calibrated on the out-of-sample predictions and must still clear the 3-point edge after fees against Kalshi's price.
+- **Labels:** Kalshi's own strike and result for each settled window, where the API serves them; otherwise the 1-minute proxy (the 60-second averages from candles).
+
+Train it on the Mac (fetches the history; about 10-20 minutes for 60 days), then restart the bot. It picks up `artifacts_ta/ta_model.pkl` by itself:
+
+```bash
+python -m btc15m.ta_strategy train --days 60 --out artifacts_ta
+```
+
+The training prints each stage, and `artifacts_ta/ta_report.json` keeps the full report. A retrained TA model starts a new TA paper account without touching the model and formula test. `--no-ta` turns it off.
 
 ### Web dashboard
 

@@ -73,7 +73,7 @@ from .live_feed import (
 from .models_calibration import ProbabilityModel
 from .recorder import Recorder
 from .state_engine import EngineConfig, MarketState, SnapshotScheduler
-from .validation_ev import DecisionConfig, DecisionEngine, diffusion_market_quote
+from .validation_ev import Decision, DecisionConfig, DecisionEngine, diffusion_market_quote
 
 
 # --------------------------------------------------------------------------
@@ -156,7 +156,7 @@ def adapt_engine_config(model_cfg: dict, spec: FeedSpec):
 class LiveEngine:
     def __init__(self, model: ProbabilityModel, lcfg: LiveConfig, clock: Clock, quotes, dcfg: DecisionConfig,
                  recorder: Optional[Recorder] = None, engine_cfg: Optional[EngineConfig] = None,
-                 source: Optional[dict] = None, model_feed_mismatch: bool = False) -> None:
+                 source: Optional[dict] = None, model_feed_mismatch: bool = False, ta=None) -> None:
         self.model = model
         self.lcfg = lcfg
         self.clock = clock
@@ -171,6 +171,15 @@ class LiveEngine:
         # shadow strategy: the simple formula (p_base) betting under the same
         # rules against the same quotes — the benchmark the model must beat
         self.shadow = DecisionEngine(dcfg)
+        # third strategy: the technical-indicator classifier (ta_strategy.py),
+        # same rules but it bets only in its own minute before the close
+        self.ta = ta
+        self.ta_engine: Optional[DecisionEngine] = None
+        if ta is not None:
+            import dataclasses
+
+            lo, hi = ta.decision_window()
+            self.ta_engine = DecisionEngine(dataclasses.replace(dcfg, tau_min_s=lo, tau_max_s=hi))
         # with Kalshi quotes, paper positions settle on Kalshi's official result
         self.official = getattr(quotes, "name", "") == "kalshi"
         if self.official:
@@ -196,7 +205,8 @@ class LiveEngine:
         self.window_preds: Dict[int, List[tuple]] = {}
         self.live_scores = {"n": 0, "brier_base": 0.0, "brier_cal": 0.0, "ll_base": 0.0, "ll_cal": 0.0,
                             "n_mkt": 0, "brier_mkt": 0.0, "brier_cal_m": 0.0, "brier_base_m": 0.0,
-                            "n_official": 0, "n_agree": 0, "pnl": 0.0, "pnl_base": 0.0, "fills": 0, "fills_base": 0}
+                            "n_official": 0, "n_agree": 0, "pnl": 0.0, "pnl_base": 0.0, "fills": 0, "fills_base": 0,
+                            "pnl_ta": 0.0, "fills_ta": 0}
         self.settled: Deque[dict] = deque(maxlen=50)
         self.bets: Deque[dict] = deque(maxlen=200)  # recent paper bets (both strategies) for the dashboard
         self.history: Deque[dict] = deque(maxlen=7200)  # compact rows for the web dashboard
@@ -249,6 +259,32 @@ class LiveEngine:
                 self.state.on_event(ev)
 
     # ---- scoring ------------------------------------------------------------
+    def _ta_decide(self, snap: dict, t: int, wid: int, bid: float, ask: float, bsz: float, asz: float,
+                   reasons: List[str]):
+        """The TA strategy's bet for this tick: (Decision, P(YES)) or None."""
+        if self.ta is None:
+            return None
+        lo, hi = self.ta.decision_window()
+        tau = snap["tau_s"]
+        if not (lo <= tau <= hi):
+            return None
+        # with Kalshi it waits for the published strike, like the outcome itself
+        if self.official and not snap.get("k_official"):
+            return None
+        r = self.ta.p_yes(wid, snap.get("K", math.nan), t)
+        if r is None:
+            return None
+        p_yes, signal = r
+        d = self.ta_engine.decide(p_yes, bid, ask, tau, wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz)
+        want = "buy_yes" if self.ta.art.direction == "up" else "buy_no"
+        if d.action != "abstain" and (not signal or d.action != want):
+            # the paper trades only when the classifier says 1 for its direction
+            d = Decision("abstain", "no_signal" if not signal else "wrong_direction", d.edge, d.cost)
+        self.ta_engine.fill(d, wid, t, p_yes)
+        self.ta_last = {"window_id": wid, "p_yes": p_yes, "signal": signal, "action": d.action, "reason": d.reason,
+                        "edge": d.edge, "tau_s": tau}
+        return d, p_yes
+
     def _safe_mode_reasons(self, snap: dict, now: int, lat_ms: float, nan_frac: float, score_lag_ms: float) -> List[str]:
         r: List[str] = []
         L = self.lcfg
@@ -312,13 +348,17 @@ class LiveEngine:
         sh_reasons = [x for x in reasons if x not in ("model_feed_mismatch", "nan_features", "non_finite_prob")]
         dec_b = self.shadow.decide(pv.get("p_base", math.nan), bid, ask, snap["tau_s"], wid, t, safe_mode=bool(sh_reasons), bid_size=bsz, ask_size=asz)
         self.shadow.fill(dec_b, wid, t, pv.get("p_base", math.nan))
-        for strat, d, pp in (("model", dec, pv.get("p_cal")), ("formula", dec_b, pv.get("p_base"))):
+        strategies = [("model", dec, pv.get("p_cal")), ("formula", dec_b, pv.get("p_base"))]
+        dec_t = self._ta_decide(snap, t, wid, bid, ask, bsz, asz, sh_reasons)
+        if dec_t is not None:
+            strategies.append(("ta", dec_t[0], dec_t[1]))
+        for strat, d, pp in strategies:
             if d.action != "abstain":
                 self._log_fill({"kind": "fill", "strategy": strat, "ts": t, "window_id": wid, "side": d.action,
                                 "contracts": d.contracts, "cost": d.cost, "edge": d.edge, "p": pp, "mkt_bid": bid,
                                 "mkt_ask": ask, "bid_size": bsz, "ask_size": asz, "tau_s": snap["tau_s"],
                                 "ticker": (getattr(self.quotes, "book", None) or {}).get("ticker")})
-                self.live_scores["fills" if strat == "model" else "fills_base"] += 1
+                self.live_scores[{"model": "fills", "formula": "fills_base", "ta": "fills_ta"}[strat]] += 1
                 self.save_paper()
         row = dict(snap)
         row.update({k: v for k, v in pv.items()})
@@ -377,11 +417,13 @@ class LiveEngine:
         ts = int(s.get("finalized_ts") or self.clock.now_ns())
         pnl = self.decision.settle(wid, y, ts)
         pnl_b = self.shadow.settle(wid, y, ts)
+        pnl_t = self.ta_engine.settle(wid, y, ts) if self.ta_engine is not None else 0.0
         row = dict(s, n_preds=len(preds), pnl=pnl, bankroll=self.decision.bankroll, pnl_base=pnl_b,
                    bankroll_base=self.shadow.bankroll, y_settled=y)
         ls = self.live_scores
         ls["pnl"] += pnl
         ls["pnl_base"] += pnl_b
+        ls["pnl_ta"] = ls.get("pnl_ta", 0.0) + pnl_t
         if official is not None:
             y_off, raw = official
             row["y_official"] = y_off if y_off >= 0 else None
@@ -411,18 +453,32 @@ class LiveEngine:
                 ls["brier_mkt"] += row["brier_mkt"]
                 ls["brier_cal_m"] += float(np.mean((pc[ok] - y) ** 2))
                 ls["brier_base_m"] += float(np.mean((pb[ok] - y) ** 2))
-        for strat, eng in (("model", self.decision), ("formula", self.shadow)):
+        for strat, eng in self._engines():
             for f in eng.fills:
                 if f.get("window_id") == wid and not f.get("_logged"):
                     f["_logged"] = True
                     self._log_fill({"kind": "settle", "strategy": strat, "window_id": wid, "side": f["side"], "contracts": f["k"],
                                     "cost": f["cost"], "y": y, "pnl": f["pnl"], "y_official": row.get("y_official")})
-        for eng in (self.decision, self.shadow):
+        for _, eng in self._engines():
             if len(eng.fills) > 2000:
                 del eng.fills[:-1000]
         self.rec.settlement(row)
         self.settled.append(row)
         self.save_paper()
+
+    def _engines(self):
+        out = [("model", self.decision), ("formula", self.shadow)]
+        if self.ta_engine is not None:
+            out.append(("ta", self.ta_engine))
+        return out
+
+    def _ta_config(self) -> Optional[dict]:
+        if self.ta is None:
+            return None
+        from dataclasses import asdict
+
+        return {"strategy": self.ta.art.describe(), "decision": asdict(self.ta_engine.cfg),
+                "model": f"{getattr(self.ta, 'path', '')} sha256:{getattr(self.ta, 'sha', '')}"}
 
     # ---- paper account persistence -------------------------------------------
     def _track_bet(self, rec: dict) -> None:
@@ -430,6 +486,9 @@ class LiveEngine:
         kind = rec.get("kind")
         if kind == "reset":
             self.bets.clear()
+        elif kind == "reset_ta":
+            for b in [b for b in self.bets if b["strategy"] == "ta"]:
+                self.bets.remove(b)
         elif kind == "fill":
             k, c = int(rec.get("contracts") or 0), rec.get("cost")
             self.bets.append({"ts": rec.get("ts"), "window_id": rec.get("window_id"), "ticker": rec.get("ticker"),
@@ -493,7 +552,8 @@ class LiveEngine:
         import json
 
         st = {"config": self._paper_config(), "saved": fmt_ts(self.clock.now_ns()), "model": self.decision.to_state(),
-              "formula": self.shadow.to_state(), "live_scores": self.live_scores}
+              "formula": self.shadow.to_state(), "live_scores": self.live_scores,
+              "ta": {"config": self._ta_config(), "state": self.ta_engine.to_state()} if self.ta_engine is not None else None}
         tmp = self.paper_path + ".tmp"
         try:
             with open(tmp, "w") as f:
@@ -521,8 +581,20 @@ class LiveEngine:
         self.decision.load_state(st["model"])
         self.shadow.load_state(st["formula"])
         self.live_scores.update(st.get("live_scores", {}))
+        ta_msg = ""
+        if self.ta_engine is not None:
+            # the TA account is separate: a new or retrained TA model starts its own
+            # account without invalidating the model / formula test
+            t = st.get("ta") or {}
+            if t.get("config") == self._ta_config():
+                self.ta_engine.load_state(t["state"])
+                ta_msg = f", TA ${self.ta_engine.bankroll:,.2f}"
+            else:
+                self.live_scores["pnl_ta"], self.live_scores["fills_ta"] = 0.0, 0
+                ta_msg = "; TA strategy: new account (new or retrained TA model)"
+                self._log_fill({"kind": "reset_ta", "ts": self.clock.now_ns()})
         self._replay_bets()
-        return f"paper account restored from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}"
+        return f"paper account restored from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}{ta_msg}"
 
     # ---- auxiliary tasks -----------------------------------------------------
     async def resync_loop(self) -> None:
@@ -661,7 +733,10 @@ class LiveEngine:
                       "open_formula": sum(len(v) for v in self.shadow.open.values()),
                       "awaiting_official": len(self.pending_settle), "max_dd_model": self.decision.max_dd,
                       "max_dd_formula": self.shadow.max_dd, "halted": self.decision.halted,
-                      "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1]},
+                      "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1],
+                      "ta": ({"bankroll": self.ta_engine.bankroll, "max_dd": self.ta_engine.max_dd,
+                              "open": sum(len(v) for v in self.ta_engine.open.values()), "halted": self.ta_engine.halted,
+                              "last": getattr(self, "ta_last", None), **self.ta.status()} if self.ta_engine is not None else None)},
             "warmup_needed": self.ecfg.warmup_min_rv_returns, "tick": self.tick(),
             "initial_bankroll": self.decision.cfg.initial_bankroll, "current": cur, "history": hist,
             "health": {
@@ -697,6 +772,8 @@ class LiveEngine:
         prod_tasks = [asyncio.create_task(p.run(self.stop) if not isinstance(p, SimulatedExchange) else p.run(self.enqueue, self.stop), name=f"producer{i}") for i, p in enumerate(producers)]
         if self.official:
             prod_tasks.append(asyncio.create_task(self.quotes.run(self.stop), name="kalshi"))
+        if self.ta is not None:
+            prod_tasks.append(asyncio.create_task(self.ta.run(self.stop), name="ta_candles"))
         try:
             if duration_s:
                 await asyncio.wait_for(self.stop.wait(), timeout=duration_s)
@@ -771,13 +848,33 @@ def build_live(model: ProbabilityModel, a: argparse.Namespace, lcfg: LiveConfig)
         quotes = NoQuotes()
     source = {"kind": "live", "feed": spec.name, "label": spec.label, "symbol": a.symbol or spec.symbol, "url": spec.ws_url}
     dcfg = getattr(a, "dcfg", None) or DecisionConfig(edge_threshold=a.edge)
+    ta = load_ta(getattr(a, "ta_model", None), clock) if not getattr(a, "no_ta", False) and a.quotes == "kalshi" else None
     eng = LiveEngine(model, lcfg, clock, quotes, dcfg, Recorder(lcfg.out_dir),
-                     engine_cfg=ecfg, source=source, model_feed_mismatch=mismatch)
+                     engine_cfg=ecfg, source=source, model_feed_mismatch=mismatch, ta=ta)
     if a.quotes == "kalshi":
         quotes.rec = eng.rec  # record every Kalshi response raw
+    if ta is not None:
+        ta.rec = eng.rec  # and every Coinbase candle response the TA strategy used
     producers, stats, rest = make_producers(spec, eng.enqueue, clock, a.symbol)
     eng.feed_stats = stats
     return eng, producers, rest
+
+
+def load_ta(path: Optional[str], clock):
+    """The technical-indicator strategy (ta_strategy.py), if its artifact exists."""
+    path = path or "artifacts_ta/ta_model.pkl"
+    if not os.path.exists(path):
+        return None
+    import hashlib
+
+    from .ta_strategy import TAStrategy, load_artifact
+
+    ta = TAStrategy(load_artifact(path), clock)
+    ta.path = path
+    with open(path, "rb") as f:
+        ta.sha = hashlib.sha256(f.read()).hexdigest()[:16]
+    print(f"TA strategy (paper, from {path}): {ta.art.describe()}", flush=True)
+    return ta
 
 
 #: backwards-compatible name
@@ -884,6 +981,8 @@ def main(argv=None) -> None:
                     help="market prices for paper bets: kalshi (KXBTC15M, read-only, default), none, proxy (demo only)")
     ap.add_argument("--kalshi-base", default=None, help="override the Kalshi API base URL (testing)")
     ap.add_argument("--reset-paper", action="store_true", help="start a new paper account in --out (keeps the old file)")
+    ap.add_argument("--ta-model", default=None, help="TA strategy artifact (default artifacts_ta/ta_model.pkl if it exists)")
+    ap.add_argument("--no-ta", action="store_true", help="do not run the TA strategy")
     ap.add_argument("--ws-url", default=None, help="override the WebSocket URL of --feed coinbase|bitstamp (testing against a local server)")
     ap.add_argument("--out", default="live_out")
     ap.add_argument("--duration", type=float, default=None, help="wall-clock seconds to run")

@@ -6,4 +6,6 @@ lightgbm>=4.3
 pyarrow>=16
 websockets>=13
 certifi>=2024.2
+optuna>=3.6
+xgboost>=2.0
 pytest>=8

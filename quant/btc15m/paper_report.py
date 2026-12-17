@@ -43,7 +43,8 @@ def main(argv=None) -> int:
     fills = _load(os.path.join(a.live_dir, "paper_fills.jsonl"))
     # only the current paper account (after the last --reset-paper)
     last_reset = max((i for i, f in enumerate(fills) if f.get("kind") == "reset"), default=-1)
-    fills = fills[last_reset + 1:]
+    last_ta = max((i for i, f in enumerate(fills) if f.get("kind") == "reset_ta"), default=-1)
+    fills = [f for i, f in enumerate(fills) if i > last_reset and (f.get("strategy") != "ta" or i > last_ta)]
     if not rows:
         print(f"no settlements in {a.live_dir}/settlements.jsonl yet")
         return 1
@@ -82,10 +83,11 @@ def main(argv=None) -> int:
     agree_w = {r["window_id"] for r in agree}
     bad_w = {r["window_id"] for r in bad}
     print()
-    for strat in ("model", "formula"):
+    for strat in ("model", "formula", "ta"):
         s = [f for f in settles if f.get("strategy") == strat and _fin(f.get("pnl"))]
         if not s:
-            print(f"{strat:<8}: no settled bets")
+            if strat != "ta" or any(f.get("strategy") == "ta" for f in fills):
+                print(f"{strat:<8}: no settled bets")
             continue
         won = sum(f["pnl"] > 0 for f in s)
         staked = sum(f["contracts"] * f["cost"] for f in s)
