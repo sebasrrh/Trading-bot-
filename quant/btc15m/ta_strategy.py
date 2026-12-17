@@ -602,6 +602,7 @@ class TAStrategy:
         self.p_cache: Dict[int, Optional[Tuple[float, int]]] = {}
         self.errors = 0
         self.last_error = ""
+        self.fetched_to = 0
 
     async def _get(self, start_ns: int, end_ns: int) -> None:
         url = COINBASE_CANDLES.format(product=self.product) + f"?granularity=60&start={_iso(start_ns)}&end={_iso(end_ns)}"
@@ -631,9 +632,19 @@ class TAStrategy:
         while not stop.is_set():
             now = self.clock.now_ns()
             need = now - now % NS_MIN - NS_MIN  # the minute that just closed
-            if need not in self.bars:
+            if need not in self.bars and need > self.fetched_to:
+                # everything missing since the last bar we hold (a stall or sleep longer
+                # than a few minutes must not leave holes the indicators would carry over)
+                lo = max(self.bars) + NS_MIN if self.bars else need - self.history_min * NS_MIN
+                lo = max(lo, need - self.history_min * NS_MIN, self.fetched_to + NS_MIN)
                 try:
-                    await self._get(need - 9 * NS_MIN, need)
+                    while lo <= need and not stop.is_set():
+                        await self._get(lo, min(lo + 299 * NS_MIN, need))
+                        lo += 300 * NS_MIN
+                    if need in self.bars or now >= need + 3 * NS_MIN:
+                        # Coinbase can publish a candle a few seconds late, so retry for a
+                        # while; a minute with no trades never gets one: stop asking then
+                        self.fetched_to = need
                 except Exception as e:  # noqa: BLE001
                     self.errors += 1
                     self.last_error = f"{type(e).__name__}: {e}"[:200]

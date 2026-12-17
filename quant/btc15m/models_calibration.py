@@ -68,6 +68,7 @@ EPS_RATE = 1e-12
 ODD_TOKENS = (
     "obi_l1", "obi_l5", "obi_w10", "micro_disloc", "_ofi_", "_svi_", "snotional", "int_imb",
     "leadlag_", "basis_z", "rskew", "funding", "premium", "oi_delta",
+    "bi_l5", "hk_mid_imb", "hk_press_imb",
 )
 
 

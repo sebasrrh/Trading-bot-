@@ -149,10 +149,11 @@ def test_ta_live_third_strategy_against_kalshi(tmp_path):
     assert settled and eng.live_scores["fills_ta"] == len(ta_fills)
     assert eng.ta_engine.bankroll == pytest.approx(1000.0 + sum(f["pnl"] for f in settled))
     # live probability == the same features computed offline from all candles
-    ind = indicator_frame(bars_frame(bars, min(bars), max(bars) + NS_MIN))
-    for f in ta_fills:
+    for f in ta_fills:  # same history span as the live call (history_min minutes before the decision)
         w = f["window_id"]
-        x = row_features(ind, window_end_ns(w) - 10 * NS_MIN, offs[w], 10)
+        t_dec = window_end_ns(w) - 10 * NS_MIN
+        ind = indicator_frame(bars_frame(bars, t_dec - ta.history_min * NS_MIN, t_dec))
+        x = row_features(ind, t_dec, offs[w], 10)
         assert f["p"] == pytest.approx(float(_LinModel().predict_proba(x.reshape(1, -1))[0, 1]), abs=1e-9)
     ps = eng.public_state()["paper"]
     assert ps["ta"]["bankroll"] == eng.ta_engine.bankroll and any(b["strategy"] == "ta" for b in ps["bets"])

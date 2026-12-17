@@ -24,7 +24,10 @@ quant/
     live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
-  tests/                  49 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
+    kalshi.py             read-only Kalshi KXBTC15M connector (paper only)
+    ta_strategy.py        technical-indicator classifier strategy (paper)
+    lob_hawkes.py         order-book event / multivariate Hawkes analysis on recordings
+  tests/                  53 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -133,6 +136,27 @@ python -m btc15m.ta_strategy train --days 60 --out artifacts_ta
 ```
 
 The training prints each stage, and `artifacts_ta/ta_report.json` keeps the full report. A retrained TA model starts a new TA paper account without touching the model and formula test. `--no-ta` turns it off.
+
+### Order-book events and Hawkes intensities (`lob_hawkes.py`)
+
+Ideas taken from Raffaelli, Fiori & Lillo (2026), "Forecasting Bitcoin price movements using multivariate Hawkes processes and limit order book data". The paper predicts the sign of the next mid-price change, seconds ahead, with no costs. That is not a 15-minute bet, so the useful parts are added as **inputs and diagnostics**, not as a fourth strategy.
+
+- **New features in every snapshot (per venue, incremental, zero-lookahead):**
+  - `bi_l5`: the paper's Base Imbalance at depth 5, ((P1bid − P5bid) − (P5ask − P1ask)) / sum.
+  - The top of book is classified into the paper's six event types: mid up (c+), mid down (c−), bid size up (l+), ask size up (l−), ask size down (s), bid size down (b). Each type feeds exponential-kernel intensities (10 s and 60 s), giving `hk_mid_imb_10/60` (c+ vs c−), `hk_press_imb_10/60` (buy pressure l+, s vs sell pressure l−, b), `hk_liq_imb_60` and `hk_mid_rate_60`.
+  - Existing models do not change: they keep the feature list they were fit with. The new columns only count after a retrain.
+- **Research script on your own recording:**
+  - event counts and the transition matrix;
+  - BI vs the next return, raw and decile-sorted Pearson;
+  - a multivariate Hawkes fit with exponential kernels (least squares + l1, FISTA) on random 2-minute scenarios, comparing HawkesSign with an MA5 benchmark, with no cost and paying half the spread;
+  - the fitted branching ratios;
+  - the decile correlation of each new feature with the BTC return to the 15-minute close.
+
+```bash
+python -m btc15m.lob_hawkes --live-dir live_v2
+```
+
+Simplifications: COE (the paper's best model) is replaced by a BI-linear fit; the Hawkes fit is on a time grid (dt 20 ms) with one shared decay chosen by loss. Coinbase sends level-2 changes but the bot keeps only the top-of-book transitions, so the event counts differ from the paper's LOBSTER-style data.
 
 ### Web dashboard
 

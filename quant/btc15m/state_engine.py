@@ -341,6 +341,26 @@ class DepthSynchronizer:
 # --------------------------------------------------------------------------
 
 
+HK_TYPES = ("c+", "c-", "l+", "l-", "s", "b")
+HK_TAUS = (10.0, 60.0)
+
+
+def _imb(a: float, b: float) -> float:
+    t = a + b
+    return (a - b) / t if t > 1e-9 else 0.0
+
+
+def base_imbalance(bid_px, ask_px, level: int = 5) -> float:
+    """Base Imbalance (Busetto & Formentin 2023; Raffaelli et al. 2026, eq. 1):
+    ((P1bid - Plbid) - (Plask - P1ask)) / ((P1bid - Plbid) + (Plask - P1ask)).
+    > 0 when the bid side is spread out (thin) relative to the ask side."""
+    if len(bid_px) < level or len(ask_px) < level:
+        return NAN
+    db = bid_px[0] - bid_px[level - 1]
+    da = ask_px[level - 1] - ask_px[0]
+    return (db - da) / (db + da) if db + da > 0 else NAN
+
+
 class VenueState:
     """Top-of-book, L2, trade flow and microstructure estimators for one venue."""
 
@@ -364,6 +384,11 @@ class VenueState:
         self.depth_hl = ec.depth_ew_half_life_s
         self.int_buy = MultiScaleIntensity(ec.intensity_taus_s)
         self.int_sell = MultiScaleIntensity(ec.intensity_taus_s)
+        # LOB event intensities (Raffaelli et al. 2026, multivariate Hawkes on
+        # LOB events): mid up / down, level-1 liquidity + / -, sell / buy
+        # pressure; exponential kernels at 10 s and 60 s
+        self.hk = {k: MultiScaleIntensity(HK_TAUS) for k in HK_TYPES}
+        self.event_log: Optional[list] = None  # research hook (lob_hawkes.py)
         self.fano = CountBinner(ec.fano_bin_s, ec.fano_n_bins)
         self.kyle_s = KyleLambda(ec.kyle_bars_s[0], ec.kyle_half_life_bars[0])
         self.kyle_l = KyleLambda(ec.kyle_bars_s[1], ec.kyle_half_life_bars[1])
@@ -397,6 +422,7 @@ class VenueState:
                 return
             e = ofi_increment(bid, bq, ask, aq, self.bid, self.bq, self.ask, self.aq)
             self.ofi.add(ts, (e,))
+            self._lob_events(ts, bid, bq, ask, aq)
         d = decay((ts - self.depth_last_ts) / 1e9, self.depth_hl) if self.depth_last_ts else 0.0
         self.depth_ew.update(0.5 * (bq + aq), d)
         self.depth_last_ts = ts
@@ -405,6 +431,29 @@ class VenueState:
         lm = math.log(0.5 * (bid + ask))
         self.kyle_s.on_mid(ts, lm)
         self.kyle_l.on_mid(ts, lm)
+
+    def _lob_events(self, ts: int, bid: float, bq: float, ask: float, aq: float) -> None:
+        """Classify a top-of-book change into the paper's LOB event types."""
+        pm, nm = self.bid + self.ask, bid + ask
+        if nm > pm:
+            codes: Tuple[str, ...] = ("c+",)
+        elif nm < pm:
+            codes = ("c-",)
+        else:
+            c = []
+            if bq > self.bq or aq > self.aq:
+                c.append("l+")
+            if bq < self.bq or aq < self.aq:
+                c.append("l-")
+            if aq > self.aq or bq < self.bq:
+                c.append("s")
+            if bq > self.bq or aq < self.aq:
+                c.append("b")
+            codes = tuple(c)
+        for k in codes:
+            self.hk[k].update(ts)
+        if self.event_log is not None and codes:
+            self.event_log.append((ts, codes, 0.5 * nm))
 
     def _tob_from_book(self, ts: int) -> None:
         if not self.book.valid:
@@ -512,11 +561,19 @@ class VenueState:
         else:
             out[p + "spread_bps"] = out[p + "obi_l1"] = out[p + "micro_disloc_bps"] = NAN
         if self.book_ok and self.cfg.depth_mode is not None:
-            _, bqs, _, aqs = self.book.top(self.cfg.book_levels)
+            bps, bqs, aps, aqs = self.book.top(self.cfg.book_levels)
             out[p + "obi_l5"] = depth_imbalance(bqs, aqs, 5)
             out[p + "obi_w10"] = depth_imbalance(bqs, aqs, 10, half_life_levels=2.0)
+            out[p + "bi_l5"] = base_imbalance(bps, aps, 5)
         else:
-            out[p + "obi_l5"] = out[p + "obi_w10"] = NAN
+            out[p + "obi_l5"] = out[p + "obi_w10"] = out[p + "bi_l5"] = NAN
+        hv = {k: v.values(now) for k, v in self.hk.items()}
+        for i, tau in enumerate(HK_TAUS):
+            t = int(tau)
+            out[f"{p}hk_mid_imb_{t}"] = _imb(hv["c+"][i], hv["c-"][i])
+            out[f"{p}hk_press_imb_{t}"] = _imb(hv["b"][i], hv["s"][i])
+        out[p + "hk_liq_imb_60"] = _imb(hv["l+"][1], hv["l-"][1])
+        out[p + "hk_mid_rate_60"] = math.log1p(hv["c+"][1] + hv["c-"][1])
         dnorm = self.depth_ew.mean if self.depth_ew.n > 0 and self.depth_ew.mean > 0 else NAN
         for w in self.ofi_windows:
             out[f"{p}ofi_{int(w)}"] = float(self.ofi.window(now, w)[0]) / dnorm if dnorm == dnorm else NAN
