@@ -99,6 +99,18 @@ def main(argv=None) -> int:
         print(f"          P&L on windows we agreed with Kalshi ${p_a:+,.2f}; on the {n_b} we disagreed ${p_b:+,.2f}")
         avg_price = sum(f["cost"] for f in s) / len(s)
         print(f"          average price paid {avg_price * 100:.1f}c per contract (fees and slippage included)")
+        # by how long before the close the bet was placed (tau from the fill record)
+        tau = {(f["strategy"], f["window_id"]): f.get("tau_s") for f in fills if f.get("kind") == "fill"}
+        buckets = ((600, 900, "10-15 min"), (480, 600, "8-10 min"), (300, 480, "5-8 min"), (0, 300, "0-5 min"))
+        print("          by time left at entry:")
+        for lo, hi, name in buckets:
+            b = [f for f in s if _fin(tau.get((strat, f["window_id"]))) and lo <= tau[(strat, f["window_id"])] < hi]
+            if b:
+                bs = sum(f["contracts"] * f["cost"] for f in b)
+                bp = sum(f["pnl"] for f in b)
+                print(f"            {name:<10}: {len(b):>3} bets, won {sum(f['pnl'] > 0 for f in b):>3}, "
+                      f"P&L ${bp:+9,.2f} ({bp / bs:+6.1%} of stake)")
+    print("\nfew bets per bucket are mostly luck: about 100+ bets per bucket are needed before trusting a difference")
     return 0
 
 
