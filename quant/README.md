@@ -24,7 +24,7 @@ quant/
     live_scorer.py        live engine: consumer, scheduler, scoring, safe-mode, terminal dashboard
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
-  tests/                  43 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
+  tests/                  45 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -106,7 +106,7 @@ python -m btc15m.live_scorer
 
 How the test works:
 
-- **Contract.** Kalshi settles on the CF Benchmarks BRTI: the strike is the 60-second average before the window opens and the result is the 60-second average before it closes. The `kalshi_spot` preset uses the same rule (`strike_rule = "avg60"`) on Coinbase prices as a proxy for the BRTI. The dashboard shows how often our outcome matches Kalshi's official one. If a model built for another rule is loaded, the bot shows a contract-mismatch banner and stays in safe mode.
+- **Contract.** Kalshi settles on the CF Benchmarks BRTI: the strike is the 60-second average before the window opens and the result is the 60-second average before it closes. The `kalshi_spot` preset uses the same rule (`strike_rule = "avg60"`) on Coinbase prices as a proxy for the BRTI. Once Kalshi publishes a window's strike (`floor_strike`, a few seconds after it opens) the bot uses that official strike for its probability and its outcome; until then it uses its own. The strike arrives as a recorded event (`kxs`), so replay reproduces it exactly. `python -m btc15m.paper_report` prints how often our outcome matched Kalshi's, our own strike vs Kalshi's, and P&L by strategy. The dashboard shows how often our outcome matches Kalshi's official one. If a model built for another rule is loaded, the bot shows a contract-mismatch banner and stays in safe mode.
 - **Fills.** Buys YES at the YES ask or NO at the NO ask (1 − YES bid), never more contracts than the visible size, in whole contracts, plus Kalshi's taker fee `ceil(0.07 · C · P · (1 − P))` rounded up to the cent per order, plus 0.5¢ slippage.
 - **Settlement.** Only on Kalshi's official result (`GET /markets/{ticker}`), never on our own price.
 - **Benchmark.** The same rules also bet on the simple formula (`p_base`). The model is only worth something if it beats the formula and Kalshi's own price (Brier on the same snapshots).

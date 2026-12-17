@@ -102,6 +102,16 @@ class ImpliedVol(NamedTuple):
     rr25: float
 
 
+class OfficialStrike(NamedTuple):
+    """The exchange's own published strike for a window (Kalshi ``floor_strike``).
+    Recorded and replayed like any feed message, so live == replay."""
+
+    ts: int
+    venue: str
+    window_id: int
+    strike: float
+
+
 class Control(NamedTuple):
     """In-band control message (data loss, disconnect). Recorded, so replay
     reproduces the exact state transitions the live engine went through."""
@@ -111,7 +121,7 @@ class Control(NamedTuple):
     kind: str
 
 
-Event = Union[Trade, BookSnapshot, BookDelta, BBO, MarkFunding, OpenInterest, ImpliedVol, Control]
+Event = Union[Trade, BookSnapshot, BookDelta, BBO, MarkFunding, OpenInterest, ImpliedVol, OfficialStrike, Control]
 
 
 def window_id(ts_ns: int) -> int:

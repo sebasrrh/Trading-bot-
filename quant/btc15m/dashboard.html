@@ -412,7 +412,7 @@ function renderLive() {
   else setValue("t-price", fin(c.S) ? "$" + num(c.S, 2) : "—");
   if (noData) $("t-price-note").textContent = `connecting to ${(ph.src && ph.src.label) || "the exchange"}…`;
   else if (fin(c.S) && fin(c.K)) { const bps = Math.log(c.S / c.K) * 1e4;
-    $("t-price-note").innerHTML = `strike $${num(c.K, 2)} · <span class="${bps >= 0 ? "good-t" : "bad-t"}">${bps >= 0 ? "+" : ""}${bps.toFixed(1)} bps</span> ${bps >= 0 ? "above" : "below"}`; }
+    $("t-price-note").innerHTML = `${s.kalshi ? (c.k_official ? "Kalshi strike" : "our strike (Kalshi's not published yet)") : "strike"} $${num(c.K, 2)} · <span class="${bps >= 0 ? "good-t" : "bad-t"}">${bps >= 0 ? "+" : ""}${bps.toFixed(1)} bps</span> ${bps >= 0 ? "above" : "below"}`; }
   else $("t-price-note").textContent = "strike not set yet (waits for the first trade of the window)";
   $("t-action").textContent = ACTION[c.action] || "—";
   const edgeTxt = fin(c.edge) ? ` · edge ${(c.edge * 100).toFixed(1)} pts` : "";

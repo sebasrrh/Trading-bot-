@@ -11,7 +11,7 @@ import pytest
 from btc15m.core import NS_PER_S, SPOT, window_end_ns, window_id, window_start_ns
 from btc15m.data_pipeline import SyntheticConfig, generate_synthetic, load_recorded_events, replay
 from btc15m.kalshi import kalshi_fee, parse_market, parse_orderbook
-from btc15m.live_feed import FEEDS, SimClock, SimulatedExchange
+from btc15m.live_feed import FEEDS, RawMsg, SimClock, SimulatedExchange, next_seq, normalize_raw
 from btc15m.live_scorer import LiveConfig, LiveEngine, adapt_engine_config
 from btc15m.recorder import Recorder, load_scored
 from btc15m.state_engine import StrikeTracker, preset_config
@@ -99,9 +99,12 @@ class _FakeKalshi:
 
     name = "kalshi"
 
-    def __init__(self, clock, flip_wid):
+    def __init__(self, clock, flip_wid, strike_off=None):
         self.clock, self.flip_wid = clock, flip_wid
         self.on_result = None
+        self.emit = None
+        # strike_off: window_id -> published strike (like Kalshi's floor_strike)
+        self.strike_off = strike_off or {}
         self.book = {"ticker": "KXBTC15M-TEST"}
         self.proxy = {}
 
@@ -115,9 +118,15 @@ class _FakeKalshi:
         return {"ticker": "KXBTC15M-TEST"}
 
     async def run(self, stop):
-        sent = set()
+        sent, ks = set(), set()
         while not stop.is_set():
             await asyncio.sleep(0.01)
+            now = self.clock.now_ns()
+            w = window_id(now)
+            # published a few seconds after the window opens, as on Kalshi
+            if self.emit and w in self.strike_off and w not in ks and now - window_start_ns(w) > 5 * NS_PER_S:
+                ks.add(w)
+                self.emit(RawMsg(now, "kalshi", "kxs", json.dumps({"window_id": w, "ticker": f"T{w}", "floor_strike": self.strike_off[w]}), next_seq()))
             for wid, y in list(self.proxy.items()):
                 if wid not in sent:
                     sent.add(wid)
@@ -241,3 +250,70 @@ def test_real_kalshi_format_deci_cent():
     m = parse_market({"ticker": "KXBTC15M-26DEC161730-30", "open_time": "2026-12-16T22:15:00Z",
                       "close_time": "2026-12-16T22:30:00Z", "status": "active", "floor_strike": 44040.1})
     assert m.is_15m_window and m.floor_strike == 44040.1
+
+
+
+def test_official_strike_event_and_tracker():
+    ev = normalize_raw(RawMsg(5, "kalshi", "kxs", json.dumps({"window_id": 7, "ticker": "T", "floor_strike": 44040.1}), 1))
+    assert len(ev) == 1 and ev[0].window_id == 7 and ev[0].strike == 44040.1
+    tr = StrikeTracker("avg60", True, 2.0)
+    assert math.isnan(tr.strike(7))
+    tr.set_official(7, 44040.1)
+    assert tr.strike(7) == 44040.1 and math.isnan(tr.own_strike(7))
+
+
+def test_kalshi_official_strike_used_live_and_in_replay(tmp_path):
+    """Kalshi's published strike replaces ours from the moment it arrives, and
+    replaying the recording gives the same snapshots bit for bit."""
+    cfg, _ = adapt_engine_config(preset_config("kalshi_spot").to_dict(), FEEDS["coinbase"])
+    tape = generate_synthetic(SyntheticConfig(days=0.04, seed=11))
+    out = str(tmp_path / "live")
+    w0 = window_id(int(tape.regime_ts[0]))
+    offs = {w: 60000.0 + 7.5 * (w - w0) for w in range(w0, w0 + 8)}
+
+    async def run():
+        clock = SimClock(int(tape.regime_ts[0]), speed=400.0)
+        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True)
+        fk = _FakeKalshi(clock, flip_wid=-1, strike_off=offs)
+        eng = LiveEngine(_StubModel(cfg), lc, clock, fk, kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
+                         source={"kind": "live", "feed": "coinbase", "label": "COINBASE BTC-USD", "symbol": "BTC-USD"})
+        eng.model_path = ""
+        orig = eng._on_settlement
+
+        def spy(st):
+            fk.proxy[int(st["window_id"])] = int(st["y"])
+            orig(st)
+
+        eng._on_settlement = spy
+        sim = SimulatedExchange(tape, clock, fmt="coinbase")
+        eng.feed_stats = {SPOT: sim.stats[SPOT]}
+
+        async def stopper():
+            while not sim.done:
+                await asyncio.sleep(0.05)
+            await asyncio.sleep(0.4)
+            eng.stop.set()
+
+        asyncio.get_running_loop().create_task(stopper())
+        await eng.run([sim], sim, duration_s=60)
+        return eng
+
+    eng = asyncio.run(run())
+    assert eng._paper_config()["strike"] == "kalshi_official"
+    live = load_scored(out)
+    off = live[live["k_official"] == 1]
+    assert len(off) > 100 and (off["K"] == off["window_id"].map(offs)).all()
+    # before the strike is published the window runs on our own avg60 strike
+    first = live[(live["window_id"] == w0 + 1) & (live["elapsed_s"] < 4)]
+    assert len(first) and (first["k_official"] == 0).all()
+    rows = [json.loads(x) for x in open(f"{out}/settlements.jsonl")]
+    done = [r for r in rows if r.get("k_official")]
+    assert done and all(r["K_settle"] == offs[r["window_id"]] and r["K_own"] != r["K_settle"] for r in done)
+    assert all(r["y"] == int(r["S_T"] >= r["K_settle"]) for r in done)
+    # parity: the recorded strike events reproduce every snapshot column
+    snaps, _ = replay(load_recorded_events(out), preset_config(f"{out}/run_info.json"), 1.0)
+    j = live.merge(snaps, on="ts", suffixes=("_live", "_rep"))
+    assert len(j) == len(live[live["ts"] <= snaps["ts"].max()]) == len(snaps)
+    for c in snaps.columns:
+        if c != "ts":
+            assert _same(j[c + "_live"].astype(float), j[c + "_rep"]).all(), c

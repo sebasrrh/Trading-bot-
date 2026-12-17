@@ -55,6 +55,7 @@ from .core import (
     MarkFunding,
     OpenInterest,
     Trade,
+    OfficialStrike,
 )
 
 
@@ -233,6 +234,9 @@ def normalize_raw(rec) -> List:
         return [OpenInterest(recv, int(d.get("time", 0)) * NS_PER_MS, venue, float(d["openInterest"]))]
     if stream == "control":
         return [Control(recv, venue, json.loads(text)["kind"])]
+    if stream == "kxs":  # Kalshi's published strike for a window
+        d = json.loads(text)
+        return [OfficialStrike(recv, venue, int(d["window_id"]), float(d["floor_strike"]))]
     return []
 
 

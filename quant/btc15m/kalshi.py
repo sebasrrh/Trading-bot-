@@ -141,6 +141,9 @@ class KalshiQuotes:
                  fetch: Callable = fetch_text, on_result: Optional[Callable[[int, int, dict], None]] = None) -> None:
         self.clock, self.rec, self.cfg, self.fetch = clock, recorder, cfg, fetch
         self.on_result = on_result
+        # engine sink for the official strike (a RawMsg the engine records and replays)
+        self.emit: Optional[Callable[[RawMsg], None]] = None
+        self.strike_sent: Dict[int, float] = {}
         self.markets: Dict[int, KalshiMarket] = {}  # window_id -> market
         self.book: Optional[dict] = None  # latest parsed book + ticker/window/recv_ns
         self.pending: Dict[int, KalshiMarket] = {}  # closed, awaiting official result
@@ -188,6 +191,19 @@ class KalshiQuotes:
             if w not in self.pending:
                 self.markets.pop(w, None)
 
+    def _emit_strikes(self, now: int) -> None:
+        """Hand the engine each active window's published strike (once per value)."""
+        if self.emit is None:
+            return
+        for w, m in sorted(self.markets.items()):
+            k = m.floor_strike
+            if not (k == k and k > 0) or m.open_ns > now or now >= m.close_ns or self.strike_sent.get(w) == k:
+                continue
+            self.strike_sent[w] = k
+            self.emit(RawMsg(now, VENUE, "kxs", json.dumps({"window_id": w, "ticker": m.ticker, "floor_strike": k}), next_seq()))
+        for w in sorted(self.strike_sent)[:-12]:
+            del self.strike_sent[w]
+
     async def poll_book(self, wid: int) -> None:
         m = self.markets.get(wid)
         if m is None:
@@ -213,9 +229,12 @@ class KalshiQuotes:
             now = self.clock.now_ns()
             wid = window_id(now)
             try:
-                if t - last_disc >= self.cfg.discover_s or wid not in self.markets:
+                cur = self.markets.get(wid)
+                # rediscover on a new window, and every poll until its strike is published
+                if t - last_disc >= self.cfg.discover_s or cur is None or not (cur.floor_strike == cur.floor_strike):
                     last_disc = t
                     await self.discover()
+                    self._emit_strikes(self.clock.now_ns())
                 await self.poll_book(wid)
             except Exception:  # noqa: BLE001 - recorded in stats; keep polling
                 pass

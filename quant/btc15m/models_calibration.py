@@ -47,7 +47,7 @@ META_COLS = {
     "ts", "window_id", "elapsed_s", "K", "S", "last_trade", "logm", "half_spread_log",
     "settle_book_age_s", "lead_book_age_s", "book_ok", "is_warmed_up", "n_rv",
     "rv_300", "rv_900", "rv_3600", "bpv_300", "bpv_900", "bpv_3600",
-    "medrv_300", "medrv_900", "medrv_3600", "iv_atm", "rr25", "tau_s", "tau_eff_s",
+    "medrv_300", "medrv_900", "medrv_3600", "iv_atm", "rr25", "tau_s", "tau_eff_s", "k_official",
 }
 LABEL_COLS = {"K_settle", "S_T", "y", "fwd_rv", "fwd_dmid_spr", "label_ok", "regime", "direction"}
 MONOTONE_UP = ("z", "logm_bps", "base_logit")

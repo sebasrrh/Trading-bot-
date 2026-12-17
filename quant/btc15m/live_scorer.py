@@ -175,6 +175,7 @@ class LiveEngine:
         self.official = getattr(quotes, "name", "") == "kalshi"
         if self.official:
             quotes.on_result = self.on_official_result
+            quotes.emit = self.enqueue  # Kalshi's published strike -> recorded event stream
         self.contract_mismatch = self.official and self.ecfg.strike_rule != "avg60"
         self.pending_settle: Dict[int, dict] = {}
         self.official_y: Dict[int, tuple] = {}
@@ -484,7 +485,7 @@ class LiveEngine:
                 self._model_sha = "?"
         model = f"{self.model_path} sha256:{getattr(self, '_model_sha', '')}" if self.model_path else ""
         return {"decision": asdict(self.dcfg), "model": model, "quotes": getattr(self.quotes, "name", ""),
-                "strike_rule": self.ecfg.strike_rule}
+                "strike_rule": self.ecfg.strike_rule, **({"strike": "kalshi_official"} if self.official else {})}
 
     def save_paper(self) -> None:
         if not self.lcfg.persist_paper:
@@ -637,7 +638,7 @@ class LiveEngine:
             })
         lat = np.array(self.lat_ms) if self.lat_ms else np.array([0.0])
         r = self.last_row or {}
-        cur_keys = ("ts", "window_id", "tau_s", "K", "S", "z", "sigma_ann", "p_base", "p_cal", "p_raw", "p_linear",
+        cur_keys = ("ts", "window_id", "tau_s", "K", "k_official", "S", "z", "sigma_ann", "p_base", "p_cal", "p_raw", "p_linear",
                     "mkt_bid", "mkt_ask", "action", "reason", "edge", "frac", "contracts", "ev", "bankroll",
                     "safe_mode", "safe_reasons", "infer_ms", "score_lag_ms", "nan_frac", "is_warmed_up",
                     "vol_pct", "perp_vpin", "spot_obi_l1", "perp_svi_300", "n_rv", "last_trade", "elapsed_s",

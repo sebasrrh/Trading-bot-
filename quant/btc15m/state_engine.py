@@ -36,6 +36,7 @@ from .core import (
     Control,
     ImpliedVol,
     MarkFunding,
+    OfficialStrike,
     OpenInterest,
     Trade,
     window_end_ns,
@@ -589,6 +590,8 @@ class StrikeTracker:
         self.w: Dict[int, List[float]] = {}
         self.closes: Dict[int, float] = {}
         self.finalized: Dict[int, bool] = {}
+        # the exchange's published strike (Kalshi floor_strike): used as K when known
+        self.official: Dict[int, float] = {}
         self.out: Deque[dict] = deque(maxlen=10000)
 
     def _fill_to(self, m_hi: int) -> None:
@@ -629,7 +632,18 @@ class StrikeTracker:
         if exch_ts >= rec[2]:
             rec[2], rec[3] = exch_ts, px
 
+    def set_official(self, wid: int, k: float) -> None:
+        self.official[wid] = k
+        if len(self.official) > 4 * self.keep:
+            for w in sorted(self.official)[: len(self.official) - 4 * self.keep]:
+                del self.official[w]
+
     def strike(self, wid: int) -> float:
+        k = self.official.get(wid)
+        return k if k is not None else self.own_strike(wid)
+
+    def own_strike(self, wid: int) -> float:
+        """K from our own prices under the contract rule (ignores the official one)."""
         if self.rule == "avg60":
             a, n = self.avg(window_start_ns(wid) // NS_PER_S)
             return a if n == self.AVG_S else NAN
@@ -674,7 +688,8 @@ class StrikeTracker:
             self.finalized[wid] = True
             y = int(s_t >= k) if self.tie_up else int(s_t > k)
             if k == k and s_t == s_t:
-                self.out.append({"window_id": wid, "K_settle": k, "S_T": s_t, "y": y, "finalized_ts": now})
+                self.out.append({"window_id": wid, "K_settle": k, "S_T": s_t, "y": y, "finalized_ts": now,
+                                 "K_own": self.own_strike(wid), "k_official": int(wid in self.official)})
         for d in (self.closes, self.finalized):
             if len(d) > 4 * self.keep:
                 for k in sorted(d)[: len(d) - 4 * self.keep]:
@@ -727,13 +742,14 @@ class MarketState:
             MarkFunding: self._on_mark,
             OpenInterest: self._on_oi,
             ImpliedVol: self._on_iv,
+            OfficialStrike: self._on_official_strike,
             Control: self._on_control,
         }
 
     # ---- ingestion -----------------------------------------------------
     def on_event(self, ev) -> None:
         v = getattr(ev, "venue", None)
-        if v is not None and v not in self.venues and not isinstance(ev, ImpliedVol):
+        if v is not None and v not in self.venues and not isinstance(ev, (ImpliedVol, OfficialStrike)):
             return  # e.g. perp events with a spot-only config (same live and replay)
         ts = ev.ts
         if ts < self.last_ts:
@@ -801,6 +817,10 @@ class MarketState:
     def _on_oi(self, ev: OpenInterest) -> None:
         self.oi_hist.append((ev.ts, ev.oi))
 
+    def _on_official_strike(self, ev: OfficialStrike) -> None:
+        if ev.strike > 0 and ev.strike == ev.strike:
+            self.strikes.set_official(ev.window_id, ev.strike)
+
     def _on_iv(self, ev: ImpliedVol) -> None:
         self.iv_atm, self.rr25, self.iv_ts = ev.atm_iv, ev.rr25, ev.ts
 
@@ -840,6 +860,7 @@ class MarketState:
         K = self.strikes.strike(wid)
         S = self.settle.mid
         out["K"] = K
+        out["k_official"] = 1.0 if wid in self.strikes.official else 0.0
         out["S"] = S
         out["last_trade"] = self.settle.last_trade_px
         out["logm"] = math.log(S / K) if S > 0 and K > 0 else NAN

@@ -54,12 +54,16 @@ def main(argv=None) -> int:
     if off:
         print(f"our outcome = Kalshi's    : {len(agree)}/{len(off)} ({len(agree) / len(off):.0%})")
 
-    dk = [(r["K_settle"] / r["kalshi_strike"] - 1) * 1e4 for r in rows
-          if _fin(r.get("K_settle")) and _fin(r.get("kalshi_strike")) and r["kalshi_strike"] > 0]
+    own = lambda r: r.get("K_own", r.get("K_settle"))  # noqa: E731 - our own strike (before using Kalshi's)
+    dk = [(own(r) / r["kalshi_strike"] - 1) * 1e4 for r in rows
+          if _fin(own(r)) and _fin(r.get("kalshi_strike")) and r["kalshi_strike"] > 0]
+    n_off_k = sum(1 for r in rows if r.get("k_official"))
+    if n_off_k:
+        print(f"windows priced on Kalshi's strike: {n_off_k}/{len(rows)}")
     if dk:
         dk_s = sorted(dk)
         med = dk_s[len(dk_s) // 2]
-        print(f"our strike - Kalshi's     : median {med:+.2f} bps, mean |diff| {sum(abs(x) for x in dk) / len(dk):.2f} bps, "
+        print(f"our own strike - Kalshi's : median {med:+.2f} bps, mean |diff| {sum(abs(x) for x in dk) / len(dk):.2f} bps, "
               f"max |diff| {max(abs(x) for x in dk):.2f} bps  (n={len(dk)})")
 
     bad = [r for r in off if int(r["y"]) != int(r["y_official"])]
@@ -67,8 +71,9 @@ def main(argv=None) -> int:
         print("\nwindows where we disagreed with Kalshi:")
         print(f"  {'ticker':<26} {'our K':>11} {'Kalshi K':>11} {'our S_T':>11} {'S_T vs K':>9}  ours  Kalshi")
         for r in bad:
-            k, kk, st = r.get("K_settle"), r.get("kalshi_strike"), r.get("S_T")
-            dist = (st / k - 1) * 1e4 if _fin(st) and _fin(k) else float("nan")
+            k, kk, st = own(r), r.get("kalshi_strike"), r.get("S_T")
+            kd = r.get("K_settle")
+            dist = (st / kd - 1) * 1e4 if _fin(st) and _fin(kd) else float("nan")
             print(f"  {str(r.get('kalshi_ticker') or r.get('window_id')):<26} {k or float('nan'):>11,.2f} "
                   f"{kk or float('nan'):>11,.2f} {st or float('nan'):>11,.2f} {dist:>+8.1f}b  "
                   f"{'YES' if r['y'] else 'NO':>4}  {'YES' if r['y_official'] else 'NO':>6}")
