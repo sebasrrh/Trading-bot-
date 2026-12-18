@@ -25,9 +25,10 @@ quant/
     web_dashboard.py      local web dashboard server (SSE) + offline log viewer
     dashboard.html        the dashboard page (self-contained: no CDN, no build step)
     kalshi.py             read-only Kalshi KXBTC15M connector (paper only)
+    basis.py              Coinbase vs Kalshi's index: strike-gap filter, probability correction
     ta_strategy.py        technical-indicator classifier strategy (paper)
     lob_hawkes.py         order-book event / multivariate Hawkes analysis on recordings
-  tests/                  53 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
+  tests/                  55 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -120,6 +121,14 @@ The dashboard lists every paper bet (YES or NO, contracts, price, amount staked,
 All Kalshi responses are recorded with the price feed, so after 1 to 2 weeks you can retrain on real data with the command above that uses `--recorded live_out`.
 
 The `kalshi_spot` model is trained on synthetic data. On synthetic data its calibrated probability does not yet beat the simple formula for this contract, so treat early results as a test of the setup, not of the edge.
+
+**Coinbase vs Kalshi's index (`basis.py`).** Kalshi settles on the BRTI, which averages several exchanges, and the bot reads Coinbase. Each window gives one measurement of that gap: our own strike against Kalshi's, both 60-second averages at the open. With Kalshi, all paper strategies:
+
+- wait for Kalshi's strike before betting (`no_official_strike`);
+- skip a window whose gap is over 20 bps (`strike_gap`): that much almost always means our feed was off at the open;
+- bet on probabilities moved by the typical gap (median of the last windows) and widened by its spread (robust sd, 8 bps until 8 windows are measured), so a price a few bps from the strike is no longer a sure thing. Fills and scored rows keep both `p_cal` and `p_cal_adj`.
+
+Features and models are unchanged. The dashboard shows the gap for the current window. `--no-basis` turns it off. Turning it on changes the paper rules, so start a new account with `--reset-paper`.
 
 ### Third paper strategy: technical-indicator classifiers (`ta_strategy.py`)
 

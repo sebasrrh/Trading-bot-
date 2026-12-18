@@ -108,7 +108,7 @@ def test_ta_live_third_strategy_against_kalshi(tmp_path):
 
         ta = TAStrategy(art, clock, None, fetch=fetch)
         ta.path, ta.sha = "stub", "0"
-        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True)
+        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True, settlement_basis=False)
         eng = LiveEngine(_StubModel(cfg), lc, clock, fk, kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
                          source={"kind": "live", "feed": "coinbase", "label": "COINBASE BTC-USD", "symbol": "BTC-USD"}, ta=ta)
         eng.model_path = ""

@@ -150,7 +150,7 @@ def test_kalshi_engine_official_settlement_and_parity(tmp_path):
 
     async def run():
         clock = SimClock(int(tape.regime_ts[0]), speed=400.0)
-        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True)
+        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True, settlement_basis=False)
         first = window_id(int(tape.regime_ts[0]))
         fk = _FakeKalshi(clock, flip_wid=first + 2)
         eng = LiveEngine(model, lc, clock, fk, kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
@@ -205,7 +205,7 @@ def test_kalshi_engine_official_settlement_and_parity(tmp_path):
     assert any(b["status"] in ("won", "lost") for b in bets)
     # after a restart the list is rebuilt from paper_fills.jsonl
     clock2 = SimClock(int(tape.regime_ts[0]), 1.0)
-    eng2 = LiveEngine(model, LiveConfig(out_dir=out, persist_paper=True, dashboard=False), clock2, _FakeKalshi(clock2, -1), kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
+    eng2 = LiveEngine(model, LiveConfig(out_dir=out, persist_paper=True, dashboard=False, settlement_basis=False), clock2, _FakeKalshi(clock2, -1), kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
                       source=eng.source)
     eng2.model_path = ""
     assert "restored" in eng2.load_paper()
@@ -226,7 +226,7 @@ def test_paper_state_refuses_changed_rules(tmp_path):
     out = str(tmp_path)
     cfg = preset_config("kalshi_spot")
     clock = SimClock(10**18, 1.0)
-    mk = lambda dc: LiveEngine(_StubModel(cfg), LiveConfig(out_dir=out, persist_paper=True, dashboard=False), clock,
+    mk = lambda dc: LiveEngine(_StubModel(cfg), LiveConfig(out_dir=out, persist_paper=True, dashboard=False, settlement_basis=False), clock,
                                _FakeKalshi(clock, -1), dc, Recorder(out), engine_cfg=cfg)
     e1 = mk(kalshi_paper_config())
     e1.decision.bankroll = 1234.0

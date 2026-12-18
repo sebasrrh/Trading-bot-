@@ -251,6 +251,8 @@ const REASONS = {
   data_loss: "Recent data loss", disconnected_spot: "Spot disconnected", disconnected_perp: "Perp disconnected",
   nan_features: "Too many missing inputs", latency_budget: "Scoring too slow", score_lag: "Scoring behind",
   non_finite_prob: "No probability yet",
+  strike_gap: "Our strike far from Kalshi's: feed looks off, no bets this window",
+  no_official_strike: "Waiting for Kalshi's strike",
 };
 const ACTION = { buy_yes: "Buy YES", buy_no: "Buy NO", abstain: "Abstain" };
 const WHY = { no_depth: "no contracts resting at that price", stake_below_one_contract: "stake below one contract",
@@ -531,6 +533,10 @@ function renderPaper(s) {
       (p.ta.errors ? ` · candle errors ${p.ta.errors}` : ""))] : []),
     tile("Open / awaiting Kalshi result", `${p.open_model} / ${p.awaiting_official}`, "positions settle only on Kalshi's official outcome"),
     tile("Our outcome = Kalshi's", agree, "Coinbase 60 s average vs CF Benchmarks BRTI"),
+    ...(p.basis ? [tile("Coinbase vs Kalshi's index", fin(p.basis.current_bps) ? `${p.basis.current_bps >= 0 ? "+" : ""}${num(p.basis.current_bps, 1)} bps` : "—",
+      `this window (our strike vs Kalshi's)${p.basis.blocked ? " · " + status("warning", `over ${num(p.basis.guard_bps, 0)} bps: no bets`) : ""} · ` +
+      (p.basis.n >= 8 ? `typical ${num(p.basis.median_bps, 1)} ± ${num(p.basis.sd_bps, 1)} bps over ${p.basis.n} windows` : `${p.basis.n} windows measured; until 8, assumes 0 ± ${num(p.basis.sd_bps, 0)} bps`) +
+      " · probabilities are corrected for it")] : []),
     tile("Brier on quoted snapshots", ls.n_mkt ? (ls.brier_cal_m < ls.brier_mkt ? status("good", "Model beats Kalshi") : status("warning", "Kalshi beats model")) : "—", bm),
   ].join("");
   const bets = p.bets || [];

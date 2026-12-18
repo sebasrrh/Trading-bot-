@@ -1,0 +1,94 @@
+"""Coinbase vs the settlement index (paper bets on Kalshi only).
+
+Kalshi settles on the CF Benchmarks BRTI, an index over several exchanges;
+the bot reads Coinbase. Each window gives one free measurement of the gap:
+our own strike (the 60-second Coinbase average before the open) against
+Kalshi's (the same average of the BRTI). Both are 60-second averages, like
+the settlement itself, so their log difference has the size of the error
+the settlement price will have.
+
+Two uses, both in the live paper layer only (features and models unchanged):
+
+* guard: a window whose measured gap is too large means our feed is off
+  (a stall, a reconnect, a stale price): no bets in it;
+* adjust: the probability is moved by the typical gap (median of recent
+  windows) and widened by its spread, so a price a few bps from the strike
+  no longer looks like a sure thing.
+"""
+
+from __future__ import annotations
+
+import math
+from statistics import NormalDist
+from typing import Dict, Optional, Tuple
+
+_N = NormalDist()
+
+
+class BasisTracker:
+    def __init__(self, guard_bps: float = 20.0, keep: int = 96, min_n: int = 8,
+                 prior_sd_bps: float = 8.0, floor_sd_bps: float = 2.0) -> None:
+        self.guard_bps = guard_bps
+        self.keep = keep
+        self.min_n = min_n
+        self.prior_sd_bps = prior_sd_bps
+        self.floor_sd_bps = floor_sd_bps
+        self.b: Dict[int, float] = {}  # window_id -> log(own / official) in bps
+
+    def config(self) -> dict:
+        return {"guard_bps": self.guard_bps, "keep": self.keep, "min_n": self.min_n,
+                "prior_sd_bps": self.prior_sd_bps, "floor_sd_bps": self.floor_sd_bps,
+                "adjust": "median shift + robust sd"}
+
+    def observe(self, wid: int, k_own: float, k_official: float) -> None:
+        if wid in self.b or not (k_own > 0 and k_official > 0):
+            return
+        self.b[wid] = 1e4 * math.log(k_own / k_official)
+        for w in sorted(self.b)[: max(0, len(self.b) - self.keep)]:
+            del self.b[w]
+
+    def current(self, wid: int) -> float:
+        return self.b.get(wid, math.nan)
+
+    def blocked(self, wid: int) -> bool:
+        b = self.b.get(wid)
+        return b is not None and abs(b) > self.guard_bps
+
+    def stats(self) -> Tuple[float, float, int]:
+        """(median bps, robust sd bps, n) over recent windows within the guard.
+        Before min_n windows: no shift and the prior sd."""
+        v = sorted(x for x in self.b.values() if abs(x) <= self.guard_bps)
+        n = len(v)
+        if n < self.min_n:
+            return 0.0, self.prior_sd_bps, n
+        med = _median(v)
+        mad = _median(sorted(abs(x - med) for x in v))
+        return med, max(1.4826 * mad, self.floor_sd_bps), n
+
+    def adjust(self, p: float, var_total: float) -> float:
+        """P(YES) with Coinbase moved onto the index: the log-moneyness is
+        shifted by -median and the variance gets the gap's variance."""
+        if not (0.0 < p < 1.0) or not (var_total > 0):
+            return p
+        mu, sd, _ = self.stats()
+        s = math.sqrt(var_total)
+        sb = sd * 1e-4
+        z = _N.inv_cdf(min(max(p, 1e-9), 1 - 1e-9))
+        z2 = (z * s - mu * 1e-4) / math.sqrt(s * s + sb * sb)
+        return _N.cdf(z2)
+
+    def to_state(self) -> dict:
+        return {str(k): v for k, v in self.b.items()}
+
+    def load_state(self, st: Optional[dict]) -> None:
+        self.b = {int(k): float(v) for k, v in (st or {}).items()}
+
+    def status(self, wid: int) -> dict:
+        mu, sd, n = self.stats()
+        return {"current_bps": self.current(wid), "median_bps": mu, "sd_bps": sd, "n": n,
+                "guard_bps": self.guard_bps, "blocked": self.blocked(wid)}
+
+
+def _median(v):
+    n = len(v)
+    return v[n // 2] if n % 2 else 0.5 * (v[n // 2 - 1] + v[n // 2])
