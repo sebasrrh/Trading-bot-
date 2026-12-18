@@ -29,7 +29,8 @@ quant/
     composite.py          Kraken / Bitstamp / Gemini / Coinbase composite (paper correction)
     ta_strategy.py        technical-indicator classifier strategy (paper)
     lob_hawkes.py         order-book event / multivariate Hawkes analysis on recordings
-  tests/                  58 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
+    quantum/              experimental quantum vs classical research (not used by the bot)
+  tests/                  66 tests incl. Kalshi paper fills and settlement, live == replay bit-exact parity (Binance and Coinbase formats)
 ```
 
 ## Quick start
@@ -169,6 +170,22 @@ python -m btc15m.lob_hawkes --live-dir live_v2
 ```
 
 Simplifications: COE (the paper's best model) is replaced by a BI-linear fit; the Hawkes fit is on a time grid (dt 20 ms) with one shared decay chosen by loss. Coinbase sends level-2 changes but the bot keeps only the top-of-book transitions, so the event counts differ from the paper's LOBSTER-style data.
+
+### Quantum research engine (experimental, `btc15m/quantum/`, branch `research/quantum-crypto-engine`)
+
+Research only: it does not trade, place orders, or touch the live bot, its paper accounts or its dashboard. It asks whether quantum machine-learning models predict 15-minute BTC direction better, net of costs, than equally tuned classical ones.
+
+- Models: a variational quantum classifier (VQC), a three-class quantum neural network (QNN, Born-rule readout, parameter-shift gradients) and quantum-kernel SVMs (ZZ and ring feature maps). They run on an exact numpy statevector simulator, so no new dependency is needed.
+- Benchmarks: logistic regression, MLP, RBF and polynomial SVMs, XGBoost and LightGBM, on the same inputs and also on all features.
+- Validation: chronological walk-forward with embargo and a final untouched holdout. Every model gets the same tuning budget. Costs, Sharpe, drawdown and block-bootstrap CIs are reported. Each quantum vs classical comparison is classed A-D with Bonferroni-adjusted CIs.
+- Diagnostics: barren-plateau and kernel-concentration checks, plus positive and negative synthetic controls.
+- Docs: `docs/quantum/00_existing_system.md`, `01_literature_review.md` (verified sources), `02_methods_and_protocol.md`.
+
+```bash
+python -m btc15m.quantum.experiment --days 120 --out artifacts_quantum
+```
+
+It downloads 120 days of Coinbase 1-minute candles (cached for reruns) and writes `artifacts_quantum/quantum_report.md` and `.json`.
 
 ### Web dashboard
 
