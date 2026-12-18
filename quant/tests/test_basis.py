@@ -1,6 +1,8 @@
 """Coinbase vs Kalshi's index: strike-gap filter and probability correction."""
 
 import asyncio
+import glob
+import gzip
 import json
 import math
 
@@ -8,6 +10,7 @@ import numpy as np
 import pytest
 
 from btc15m.basis import BasisTracker
+from btc15m.composite import CompositeIndex, parse_mid
 from btc15m.core import NS_PER_S, SPOT, window_id, window_start_ns
 from btc15m.data_pipeline import SyntheticConfig, generate_synthetic
 from btc15m.live_feed import FEEDS, RawMsg, SimClock, SimulatedExchange, next_seq
@@ -85,12 +88,21 @@ def test_strike_gap_filter_and_corrected_bets(tmp_path):
 
     async def run():
         clock = SimClock(int(tape.regime_ts[0]), speed=400.0)
-        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True)
+        ref = {}
+
+        async def venues(url):  # Kraken / Bitstamp / Gemini, 3 bps under Coinbase
+            m = ref["eng"].state.settle.mid * math.exp(-3e-4)
+            if "kraken" in url:
+                return json.dumps({"error": [], "result": {"XXBTZUSD": {"a": [str(m + 0.5), "1", "1"], "b": [str(m - 0.5), "1", "1"]}}})
+            return json.dumps({"bid": str(m - 0.5), "ask": str(m + 0.5)})
+
+        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True, composite_fetch=venues)
         fk = _GapKalshi(clock, gap)
         eng = LiveEngine(_Bull(cfg), lc, clock, fk, kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
                          source={"kind": "live", "feed": "coinbase", "label": "COINBASE BTC-USD", "symbol": "BTC-USD"})
         eng.model_path = ""
         fk.eng = eng
+        ref["eng"] = eng
         orig = eng._on_settlement
 
         def spy(st):
@@ -119,6 +131,9 @@ def test_strike_gap_filter_and_corrected_bets(tmp_path):
     assert all(f["window_id"] in fk.published and f["window_id"] != gap for f in model_fills)
     for f in model_fills:  # the bet used the corrected probability
         assert f["p"] == f["p_cal_adj"] < 0.9 and f["kx_basis_bps"] == pytest.approx(3.0, abs=1e-6)
+        # the correction comes from the live composite: Coinbase is 3 bps above it
+        assert f["kx_basis_src"] == "composite" and f["kx_comp_n"] == 3
+        assert f["kx_basis_mu_bps"] == pytest.approx(3.0, abs=1.5)  # the venues were polled a moment earlier
     live = load_scored(out)
     g = live[(live["window_id"] == gap) & (live["k_official"] == 1)]
     assert len(g) and g["safe_reasons"].str.contains("strike_gap").all()
@@ -126,6 +141,29 @@ def test_strike_gap_filter_and_corrected_bets(tmp_path):
     assert len(pre) and pre["safe_reasons"].str.contains("no_official_strike").all()
     assert eng._paper_config()["settlement_basis"]["guard_bps"] == 20.0
     st = json.load(open(f"{out}/paper_state.json"))
-    assert st["basis"] and float(st["basis"][str(gap)]) == pytest.approx(60.0, abs=1e-6)
+    assert st["basis"] and float(st["basis"]["coinbase"][str(gap)]) == pytest.approx(60.0, abs=1e-6)
     ps = eng.public_state()["paper"]["basis"]
     assert ps["n"] >= 2 and ps["guard_bps"] == 20.0
+    assert ps["comp_n"] >= 2 and abs(ps["comp_median_bps"]) < 2.0  # composite strike ~ Kalshi's
+    assert set(ps["venues"]) == {"kraken", "bitstamp", "gemini"}
+    assert eng._paper_config()["composite"]["venues"] == ["bitstamp", "gemini", "kraken"]
+    assert eng._paper_config()["decision"]["daily_dd_cap"] == 1.0  # no daily stop: runs until the bankroll is spent
+    files = glob.glob(f"{out}/raw/*/*/composite.jsonl.gz")
+    assert files and any('"cmp"' in ln for f in files for ln in gzip.open(f, "rt")), "composite replies are recorded"
+
+
+def test_composite_parse_and_median():
+    assert parse_mid("kraken", json.dumps({"error": [], "result": {"XXBTZUSD": {"a": ["101", "1", "1"], "b": ["99", "1", "1"]}}})) == 100.0
+    assert parse_mid("gemini", json.dumps({"bid": "99.5", "ask": "100.5", "last": "1"})) == 100.0
+    assert math.isnan(parse_mid("kraken", json.dumps({"error": ["EGeneral"], "result": {}})))
+    clock = SimClock(10 * NS_PER_S, 1.0)
+    c = CompositeIndex(clock, venues={"a": "", "b": "", "c": ""})
+    now = 100 * NS_PER_S
+    c.quotes = {"a": (now, 100.0), "b": (now, 100.2), "c": (now - 10 * NS_PER_S, 50.0)}  # c is stale
+    assert c.value(now, 100.1) == (pytest.approx(100.1), 2)
+    c.quotes["c"] = (now, 150.0)  # a bad print far from Coinbase is ignored
+    assert c.value(now, 100.1)[1] == 2
+    c.quotes = {}
+    for k in range(60):
+        c.tick((40 + k) * NS_PER_S + 1, 100.0)  # Coinbase alone: no other venue
+    assert math.isnan(c.avg(99)) and c.avg(99, min_venues=0) == pytest.approx(100.0)

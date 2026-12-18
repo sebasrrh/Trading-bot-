@@ -537,6 +537,10 @@ function renderPaper(s) {
       `this window (our strike vs Kalshi's)${p.basis.blocked ? " · " + status("warning", `over ${num(p.basis.guard_bps, 0)} bps: no bets`) : ""} · ` +
       (p.basis.n >= 8 ? `typical ${num(p.basis.median_bps, 1)} ± ${num(p.basis.sd_bps, 1)} bps over ${p.basis.n} windows` : `${p.basis.n} windows measured; until 8, assumes 0 ± ${num(p.basis.sd_bps, 0)} bps`) +
       " · probabilities are corrected for it")] : []),
+    ...(p.basis && p.basis.venues ? [tile("Multi-exchange composite", fin(p.basis.comp) ? `$${num(p.basis.comp, 2)}` : "—",
+      `${Object.entries(p.basis.venues).map(([v, x]) => `${esc(v)} ${x.fresh ? "live" : "down"}${x.errors ? ` (${x.errors} errors)` : ""}`).join(" · ")} · ` +
+      (p.basis.src === "composite" ? `correction now ${fin(p.basis.mu_bps) ? (p.basis.mu_bps >= 0 ? "+" : "") + num(p.basis.mu_bps, 1) : "—"} ± ${num(p.basis.sd_now_bps, 1)} bps from the composite` : "other venues not available: using Coinbase's typical gap") +
+      ` · composite strike vs Kalshi's: ${p.basis.comp_n >= 8 ? `${num(p.basis.comp_median_bps, 1)} ± ${num(p.basis.comp_sd_bps, 1)} bps over ${p.basis.comp_n} windows` : `${p.basis.comp_n} windows measured`}`)] : []),
     tile("Brier on quoted snapshots", ls.n_mkt ? (ls.brier_cal_m < ls.brier_mkt ? status("good", "Model beats Kalshi") : status("warning", "Kalshi beats model")) : "—", bm),
   ].join("");
   const bets = p.bets || [];

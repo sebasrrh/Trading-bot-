@@ -49,7 +49,7 @@ from typing import Deque, Dict, List, Optional
 
 import numpy as np
 
-from .core import NS_PER_S, PERP, SPOT, fmt_ts, window_end_ns, window_id
+from .core import NS_PER_S, PERP, SPOT, fmt_ts, window_end_ns, window_id, window_start_ns
 from .live_feed import (
     FEEDS,
     BinanceEndpoints,
@@ -134,6 +134,9 @@ class LiveConfig:
     # Kalshi only: wait for Kalshi's strike, skip windows where ours is far from
     # it, and correct probabilities for the Coinbase vs index gap (basis.py)
     settlement_basis: bool = True
+    # with it: also poll other venues for a composite (composite.py); test hook for HTTP
+    composite: bool = True
+    composite_fetch: Optional[object] = None
 
 
 def adapt_engine_config(model_cfg: dict, spec: FeedSpec):
@@ -193,12 +196,20 @@ class LiveEngine:
         from .basis import BasisTracker
 
         self.basis: Optional[BasisTracker] = BasisTracker() if self.official and lcfg.settlement_basis else None
+        # other BRTI venues (Kraken, Bitstamp, Gemini): a composite closer to Kalshi's index
+        self.composite = None
+        if self.basis is not None and lcfg.composite:
+            from .composite import CompositeIndex
+
+            self.composite = CompositeIndex(clock, None, fetch=lcfg.composite_fetch)
         self.pending_settle: Dict[int, dict] = {}
         self.official_y: Dict[int, tuple] = {}
         self.paper_path = os.path.join(lcfg.out_dir, "paper_state.json")
         self.fills_path = os.path.join(lcfg.out_dir, "paper_fills.jsonl")
         self.model_path = ""
         self.rec = recorder or Recorder(lcfg.out_dir)
+        if self.composite is not None:
+            self.composite.rec = self.rec
         self.q: asyncio.Queue = asyncio.Queue(maxsize=lcfg.queue_max)
         self.stop = asyncio.Event()
         self.feed_stats: Dict[str, FeedStats] = {}
@@ -354,17 +365,20 @@ class LiveEngine:
         if self.basis is not None:
             # bets wait for Kalshi's strike, and skip windows where ours is far
             # from it (our feed is off); probabilities move onto Kalshi's index
+            comp, nv = self.composite.tick(t, snap["S"]) if self.composite is not None else (math.nan, 0)
             if snap.get("k_official"):
                 self.basis.observe(wid, self.state.strikes.own_strike(wid), snap["K"])
+                if self.composite is not None:
+                    self.basis.observe_composite(wid, self.composite.avg(window_start_ns(wid) // NS_PER_S), snap["K"])
                 if self.basis.blocked(wid):
                     reasons.append("strike_gap")
             else:
                 reasons.append("no_official_strike")
             vt = pv.get("var_total", math.nan)
-            p_cal, p_base = self.basis.adjust(p_cal, vt), self.basis.adjust(p_base, vt)
-            mu, sd, _ = self.basis.stats()
+            mu, sd, src = self.basis.shift(snap["S"], comp, nv)
+            p_cal, p_base = self.basis.adjust(p_cal, vt, mu, sd), self.basis.adjust(p_base, vt, mu, sd)
             bx = {"p_cal_adj": p_cal, "p_base_adj": p_base, "kx_basis_bps": self.basis.current(wid),
-                  "kx_basis_mu_bps": mu, "kx_basis_sd_bps": sd}
+                  "kx_basis_mu_bps": mu, "kx_basis_sd_bps": sd, "kx_basis_src": src, "kx_comp": comp, "kx_comp_n": nv}
         dec = self.decision.decide(p_cal, bid, ask, snap["tau_s"], wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz)
         self.decision.fill(dec, wid, t, p_cal)
         # the formula benchmark is not blocked by model-only safe-mode reasons
@@ -569,7 +583,8 @@ class LiveEngine:
         model = f"{self.model_path} sha256:{getattr(self, '_model_sha', '')}" if self.model_path else ""
         return {"decision": asdict(self.dcfg), "model": model, "quotes": getattr(self.quotes, "name", ""),
                 "strike_rule": self.ecfg.strike_rule, **({"strike": "kalshi_official"} if self.official else {}),
-                **({"settlement_basis": self.basis.config()} if self.basis is not None else {})}
+                **({"settlement_basis": self.basis.config()} if self.basis is not None else {}),
+                **({"composite": self.composite.config()} if self.composite is not None else {})}
 
     def save_paper(self) -> None:
         if not self.lcfg.persist_paper:
@@ -761,7 +776,10 @@ class LiveEngine:
                       "open_model": sum(len(v) for v in self.decision.open.values()),
                       "open_formula": sum(len(v) for v in self.shadow.open.values()),
                       "awaiting_official": len(self.pending_settle), "max_dd_model": self.decision.max_dd,
-                      "basis": self.basis.status(window_id(now)) if self.basis is not None else None,
+                      "basis": (dict(self.basis.status(window_id(now)), src=r.get("kx_basis_src"), mu_bps=r.get("kx_basis_mu_bps"),
+                                     sd_now_bps=r.get("kx_basis_sd_bps"), comp=r.get("kx_comp"), comp_n=r.get("kx_comp_n"),
+                                     **(self.composite.status(now) if self.composite is not None else {}))
+                                if self.basis is not None else None),
                       "max_dd_formula": self.shadow.max_dd, "halted": self.decision.halted,
                       "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1],
                       "ta": ({"bankroll": self.ta_engine.bankroll, "max_dd": self.ta_engine.max_dd,
@@ -804,6 +822,8 @@ class LiveEngine:
             prod_tasks.append(asyncio.create_task(self.quotes.run(self.stop), name="kalshi"))
         if self.ta is not None:
             prod_tasks.append(asyncio.create_task(self.ta.run(self.stop), name="ta_candles"))
+        if self.composite is not None:
+            prod_tasks.append(asyncio.create_task(self.composite.run(self.stop), name="composite"))
         try:
             if duration_s:
                 await asyncio.wait_for(self.stop.wait(), timeout=duration_s)
@@ -1014,6 +1034,7 @@ def main(argv=None) -> None:
     ap.add_argument("--ta-model", default=None, help="TA strategy artifact (default artifacts_ta/ta_model.pkl if it exists)")
     ap.add_argument("--no-ta", action="store_true", help="do not run the TA strategy")
     ap.add_argument("--no-basis", action="store_true", help="Kalshi: no strike-gap filter and no Coinbase vs index correction")
+    ap.add_argument("--no-composite", action="store_true", help="Kalshi: do not poll Kraken / Bitstamp / Gemini for the composite")
     ap.add_argument("--ws-url", default=None, help="override the WebSocket URL of --feed coinbase|bitstamp (testing against a local server)")
     ap.add_argument("--out", default="live_out")
     ap.add_argument("--duration", type=float, default=None, help="wall-clock seconds to run")
@@ -1042,7 +1063,7 @@ def main(argv=None) -> None:
     kalshi_live = not a.sim and a.quotes == "kalshi"
     lcfg = LiveConfig(cadence_s=a.cadence, dashboard=not a.no_dashboard, out_dir=a.out,
                       persist_paper=kalshi_live, reset_paper=a.reset_paper,
-                      settlement_basis=not a.no_basis)
+                      settlement_basis=not a.no_basis, composite=not a.no_composite)
     os.makedirs(a.out, exist_ok=True)
 
     async def _run():

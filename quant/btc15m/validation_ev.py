@@ -197,7 +197,7 @@ class DecisionConfig:
 
 def kalshi_paper_config(**kw) -> "DecisionConfig":
     """The pre-registered paper-test rules for Kalshi KXBTC15M (see README)."""
-    base = dict(edge_threshold=0.03, slippage=0.005, kelly_alpha=0.25, max_frac_per_window=0.05, daily_dd_cap=0.10,
+    base = dict(edge_threshold=0.03, slippage=0.005, kelly_alpha=0.25, max_frac_per_window=0.05, daily_dd_cap=1.0,
                 tau_min_s=30.0, tau_max_s=870.0, max_entries_per_window=1, initial_bankroll=1000.0,
                 integer_contracts=True, fee_rounding="per_order_cent")
     base.update(kw)

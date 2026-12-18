@@ -34,6 +34,8 @@ class BasisTracker:
         self.prior_sd_bps = prior_sd_bps
         self.floor_sd_bps = floor_sd_bps
         self.b: Dict[int, float] = {}  # window_id -> log(own / official) in bps
+        # with the multi-exchange composite (composite.py): log(composite strike / official)
+        self.r: Dict[int, float] = {}
 
     def config(self) -> dict:
         return {"guard_bps": self.guard_bps, "keep": self.keep, "min_n": self.min_n,
@@ -47,6 +49,13 @@ class BasisTracker:
         for w in sorted(self.b)[: max(0, len(self.b) - self.keep)]:
             del self.b[w]
 
+    def observe_composite(self, wid: int, k_comp: float, k_official: float) -> None:
+        if wid in self.r or not (k_comp > 0 and k_official > 0):
+            return
+        self.r[wid] = 1e4 * math.log(k_comp / k_official)
+        for w in sorted(self.r)[: max(0, len(self.r) - self.keep)]:
+            del self.r[w]
+
     def current(self, wid: int) -> float:
         return self.b.get(wid, math.nan)
 
@@ -54,10 +63,12 @@ class BasisTracker:
         b = self.b.get(wid)
         return b is not None and abs(b) > self.guard_bps
 
-    def stats(self) -> Tuple[float, float, int]:
+    def stats(self, which: str = "coinbase") -> Tuple[float, float, int]:
         """(median bps, robust sd bps, n) over recent windows within the guard.
-        Before min_n windows: no shift and the prior sd."""
-        v = sorted(x for x in self.b.values() if abs(x) <= self.guard_bps)
+        Before min_n windows: no shift and the prior sd. ``which``: the
+        Coinbase gap, or the composite's residual gap."""
+        d = self.b if which == "coinbase" else self.r
+        v = sorted(x for x in d.values() if abs(x) <= self.guard_bps)
         n = len(v)
         if n < self.min_n:
             return 0.0, self.prior_sd_bps, n
@@ -65,12 +76,23 @@ class BasisTracker:
         mad = _median(sorted(abs(x - med) for x in v))
         return med, max(1.4826 * mad, self.floor_sd_bps), n
 
-    def adjust(self, p: float, var_total: float) -> float:
+    def shift(self, coinbase_mid: float, comp: float, n_venues: int) -> Tuple[float, float, str]:
+        """(expected Coinbase - index gap in bps, its sd in bps, source).
+        With other venues live: today's Coinbase - composite gap plus the
+        composite's typical residual; else the typical Coinbase gap."""
+        if n_venues >= 1 and comp > 0 and coinbase_mid > 0:
+            mu_r, sd_r, _ = self.stats("composite")
+            return 1e4 * math.log(coinbase_mid / comp) + mu_r, sd_r, "composite"
+        mu, sd, _ = self.stats()
+        return mu, sd, "coinbase"
+
+    def adjust(self, p: float, var_total: float, mu: Optional[float] = None, sd: Optional[float] = None) -> float:
         """P(YES) with Coinbase moved onto the index: the log-moneyness is
-        shifted by -median and the variance gets the gap's variance."""
+        shifted by -mu (bps) and the variance gets the gap's variance."""
         if not (0.0 < p < 1.0) or not (var_total > 0):
             return p
-        mu, sd, _ = self.stats()
+        if mu is None or sd is None:
+            mu, sd, _ = self.stats()
         s = math.sqrt(var_total)
         sb = sd * 1e-4
         z = _N.inv_cdf(min(max(p, 1e-9), 1 - 1e-9))
@@ -78,15 +100,21 @@ class BasisTracker:
         return _N.cdf(z2)
 
     def to_state(self) -> dict:
-        return {str(k): v for k, v in self.b.items()}
+        return {"coinbase": {str(k): v for k, v in self.b.items()}, "composite": {str(k): v for k, v in self.r.items()}}
 
     def load_state(self, st: Optional[dict]) -> None:
-        self.b = {int(k): float(v) for k, v in (st or {}).items()}
+        st = st or {}
+        if "coinbase" not in st and "composite" not in st:  # older file: Coinbase gaps only
+            st = {"coinbase": st}
+        self.b = {int(k): float(v) for k, v in (st.get("coinbase") or {}).items()}
+        self.r = {int(k): float(v) for k, v in (st.get("composite") or {}).items()}
 
     def status(self, wid: int) -> dict:
         mu, sd, n = self.stats()
+        mr, sr, nr = self.stats("composite")
         return {"current_bps": self.current(wid), "median_bps": mu, "sd_bps": sd, "n": n,
-                "guard_bps": self.guard_bps, "blocked": self.blocked(wid)}
+                "guard_bps": self.guard_bps, "blocked": self.blocked(wid),
+                "comp_current_bps": self.r.get(wid, math.nan), "comp_median_bps": mr, "comp_sd_bps": sr, "comp_n": nr}
 
 
 def _median(v):
