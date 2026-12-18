@@ -193,13 +193,19 @@ class DecisionConfig:
     #: size capped by the contracts resting at the touch
     integer_contracts: bool = False
     fee_rounding: str = "none"  # 'none' | 'per_order_cent'
+    #: take-profit pause: once the bankroll is this many dollars above its
+    #: reference (the start, or the level at the last pause), no new bets for
+    #: take_profit_pause_s; the reference then moves to that level (0 = off)
+    take_profit_usd: float = 0.0
+    take_profit_pause_s: float = 0.0
 
 
 def kalshi_paper_config(**kw) -> "DecisionConfig":
     """The pre-registered paper-test rules for Kalshi KXBTC15M (see README)."""
     base = dict(edge_threshold=0.03, slippage=0.005, kelly_alpha=0.25, max_frac_per_window=0.05, daily_dd_cap=1.0,
                 tau_min_s=30.0, tau_max_s=870.0, max_entries_per_window=1, initial_bankroll=1000.0,
-                integer_contracts=True, fee_rounding="per_order_cent")
+                integer_contracts=True, fee_rounding="per_order_cent",
+                take_profit_usd=150.0, take_profit_pause_s=12 * 3600.0)
     base.update(kw)
     return DecisionConfig(**base)
 
@@ -228,6 +234,8 @@ class DecisionEngine:
         self.entries: Dict[int, int] = {}
         self.window_frac: Dict[int, float] = {}
         self.fills: List[dict] = []
+        self.tp_ref = self.bankroll  # take-profit reference level
+        self.paused_until = 0  # ns; no new bets before this
 
     def fee(self, c: float) -> float:
         if self.cfg.fee_model == "pq":
@@ -259,6 +267,8 @@ class DecisionEngine:
             return Decision("abstain", "tau_gate")
         if self.halted:
             return Decision("abstain", "daily_dd_halt")
+        if ts < self.paused_until:
+            return Decision("abstain", "take_profit_pause")
         if self.entries.get(wid, 0) >= c.max_entries_per_window:
             return Decision("abstain", "window_cap")
         cy = ask + c.slippage
@@ -301,7 +311,8 @@ class DecisionEngine:
         return {"bankroll": self.bankroll, "peak": self.peak, "max_dd": self.max_dd, "day": self.day,
                 "day_start": self.day_start, "halted": self.halted,
                 "open": {str(k): v for k, v in self.open.items()}, "entries": {str(k): v for k, v in self.entries.items()},
-                "window_frac": {str(k): v for k, v in self.window_frac.items()}, "n_fills": len(self.fills)}
+                "window_frac": {str(k): v for k, v in self.window_frac.items()}, "n_fills": len(self.fills),
+                "tp_ref": self.tp_ref, "paused_until": self.paused_until}
 
     def load_state(self, st: dict) -> None:
         self.bankroll, self.peak, self.max_dd = st["bankroll"], st["peak"], st["max_dd"]
@@ -309,6 +320,8 @@ class DecisionEngine:
         self.open = {int(k): v for k, v in st["open"].items()}
         self.entries = {int(k): v for k, v in st["entries"].items()}
         self.window_frac = {int(k): v for k, v in st["window_frac"].items()}
+        self.tp_ref = st.get("tp_ref", self.cfg.initial_bankroll)
+        self.paused_until = int(st.get("paused_until", 0))
 
     def fill(self, d: Decision, wid: int, ts: int, p: float) -> None:
         if d.action == "abstain":
@@ -332,6 +345,10 @@ class DecisionEngine:
         self._roll_day(ts)
         if self.bankroll < self.day_start * (1.0 - self.cfg.daily_dd_cap):
             self.halted = True
+        c = self.cfg
+        if c.take_profit_usd > 0 and self.bankroll - self.tp_ref >= c.take_profit_usd:
+            self.paused_until = int(ts + c.take_profit_pause_s * NS_PER_S)
+            self.tp_ref = self.bankroll
         return pnl
 
 

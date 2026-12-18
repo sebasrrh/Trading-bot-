@@ -257,7 +257,7 @@ const REASONS = {
 const ACTION = { buy_yes: "Buy YES", buy_no: "Buy NO", abstain: "Abstain" };
 const WHY = { no_depth: "no contracts resting at that price", stake_below_one_contract: "stake below one contract",
   safe_mode: "safe mode is on", no_quote: "no market price to compare against", tau_gate: "too close to (or too far from) settlement",
-  daily_dd_halt: "daily loss limit hit", window_cap: "already positioned this window", no_signal: "classifier says no", wrong_direction: "not its direction", edge_below_threshold: "edge too small after costs", edge: "edge above threshold" };
+  daily_dd_halt: "daily loss limit hit", window_cap: "already positioned this window", no_signal: "classifier says no", wrong_direction: "not its direction", edge_below_threshold: "edge too small after costs", edge: "edge above threshold", take_profit_pause: "paused 12 h after +$150 profit" };
 
 // ---------- line chart ----------
 // series: [{name, color, points:[[x,y],...] (null y => gap), dash}]
@@ -524,13 +524,15 @@ function renderPaper(s) {
   const ret = (b) => fin(b) ? `<span class="${moneyCls(b - init)}">${(b - init >= 0 ? "+" : "")}${((b / init - 1) * 100).toFixed(2)}%</span>` : "—";
   const agree = ls.n_official ? `${ls.n_agree}/${ls.n_official} (${pct(ls.n_agree / ls.n_official, 0)})` : "—";
   const bm = ls.n_mkt ? `model ${num(ls.brier_cal_m / ls.n_mkt, 4)} · formula ${num(ls.brier_base_m / ls.n_mkt, 4)} · Kalshi ${num(ls.brier_mkt / ls.n_mkt, 4)}` : "after the first official result";
+  const pu = p.paused_until || {}, now_ns = s.now || 0;
+  const pause = (k) => pu[k] && pu[k] > now_ns ? ` · ${status("warning", `paused after +$150 until ${new Date(pu[k] / 1e6).toISOString().slice(5, 16).replace("T", " ")} UTC`)}` : "";
   $("paper-tiles").innerHTML = [
-    tile("Model paper P&L", money(p.model - init), `${ret(p.model)} · ${ls.fills || 0} bets · max drawdown ${pct(p.max_dd_model, 1)}`),
-    tile("Formula paper P&L (benchmark)", money(p.formula - init), `${ret(p.formula)} · ${ls.fills_base || 0} bets · max drawdown ${pct(p.max_dd_formula, 1)}`),
+    tile("Model paper P&L", money(p.model - init), `${ret(p.model)} · ${ls.fills || 0} bets · max drawdown ${pct(p.max_dd_model, 1)}${pause("model")}`),
+    tile("Formula paper P&L (benchmark)", money(p.formula - init), `${ret(p.formula)} · ${ls.fills_base || 0} bets · max drawdown ${pct(p.max_dd_formula, 1)}${pause("formula")}`),
     ...(p.ta ? [tile(`TA strategy P&L (${p.ta.h_min} min before close)`, money(p.ta.bankroll - init),
       `${ret(p.ta.bankroll)} · ${ls.fills_ta || 0} bets · ${esc(p.ta.strategy)}` +
       (p.ta.last && p.ta.last.window_id === (s.current || {}).window_id ? ` · this window: P(YES) ${pct(p.ta.last.p_yes, 1)}, ${esc(WHY[p.ta.last.reason] || p.ta.last.reason)}` : "") +
-      (p.ta.errors ? ` · candle errors ${p.ta.errors}` : ""))] : []),
+      (p.ta.errors ? ` · candle errors ${p.ta.errors}` : "") + pause("ta"))] : []),
     tile("Open / awaiting Kalshi result", `${p.open_model} / ${p.awaiting_official}`, "positions settle only on Kalshi's official outcome"),
     tile("Our outcome = Kalshi's", agree, "Coinbase 60 s average vs CF Benchmarks BRTI"),
     ...(p.basis ? [tile("Coinbase vs Kalshi's index", fin(p.basis.current_bps) ? `${p.basis.current_bps >= 0 ? "+" : ""}${num(p.basis.current_bps, 1)} bps` : "—",

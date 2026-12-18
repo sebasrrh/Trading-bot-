@@ -781,6 +781,10 @@ class LiveEngine:
                                      **(self.composite.status(now) if self.composite is not None else {}))
                                 if self.basis is not None else None),
                       "max_dd_formula": self.shadow.max_dd, "halted": self.decision.halted,
+                      "paused_until": {"model": self.decision.paused_until, "formula": self.shadow.paused_until,
+                                       **({"ta": self.ta_engine.paused_until} if self.ta_engine is not None else {})},
+                      "tp_ref": {"model": self.decision.tp_ref, "formula": self.shadow.tp_ref,
+                                 **({"ta": self.ta_engine.tp_ref} if self.ta_engine is not None else {})},
                       "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1],
                       "ta": ({"bankroll": self.ta_engine.bankroll, "max_dd": self.ta_engine.max_dd,
                               "open": sum(len(v) for v in self.ta_engine.open.values()), "halted": self.ta_engine.halted,

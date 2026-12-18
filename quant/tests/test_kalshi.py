@@ -273,7 +273,7 @@ def test_kalshi_official_strike_used_live_and_in_replay(tmp_path):
 
     async def run():
         clock = SimClock(int(tape.regime_ts[0]), speed=400.0)
-        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True)
+        lc = LiveConfig(cadence_s=1.0, dashboard=False, out_dir=out, persist_paper=True, composite=False)
         fk = _FakeKalshi(clock, flip_wid=-1, strike_off=offs)
         eng = LiveEngine(_StubModel(cfg), lc, clock, fk, kalshi_paper_config(), Recorder(out), engine_cfg=cfg,
                          source={"kind": "live", "feed": "coinbase", "label": "COINBASE BTC-USD", "symbol": "BTC-USD"})
