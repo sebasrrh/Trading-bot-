@@ -131,6 +131,9 @@ class LiveConfig:
     #: keep the paper account in out_dir/paper_state.json across restarts
     persist_paper: bool = False
     reset_paper: bool = False
+    #: keep the saved balances when only the rules changed (logged as a
+    #: 'rules_change' record in paper_fills.jsonl)
+    upgrade_rules: bool = False
     # Kalshi only: wait for Kalshi's strike, skip windows where ours is far from
     # it, and correct probabilities for the Coinbase vs index gap (basis.py)
     settlement_basis: bool = True
@@ -173,6 +176,11 @@ class LiveEngine:
         self.state = MarketState(self.ecfg)
         self.sched = SnapshotScheduler(lcfg.cadence_s)
         self.dcfg = dcfg
+        from .secure import SecureConfig
+
+        # bets allowed after the take-profit level (dcfg.after_target == 'secure')
+        self.secure_cfg = SecureConfig()
+        self.secure_last: dict = {}
         self.decision = DecisionEngine(dcfg)
         # shadow strategy: the simple formula (p_base) betting under the same
         # rules against the same quotes — the benchmark the model must beat
@@ -278,7 +286,7 @@ class LiveEngine:
 
     # ---- scoring ------------------------------------------------------------
     def _ta_decide(self, snap: dict, t: int, wid: int, bid: float, ask: float, bsz: float, asz: float,
-                   reasons: List[str]):
+                   reasons: List[str], secure=None):
         """The TA strategy's bet for this tick: (Decision, P(YES)) or None."""
         if self.ta is None:
             return None
@@ -293,7 +301,8 @@ class LiveEngine:
         if r is None:
             return None
         p_yes, signal = r
-        d = self.ta_engine.decide(p_yes, bid, ask, tau, wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz)
+        d = self.ta_engine.decide(p_yes, bid, ask, tau, wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz,
+                                  secure=secure)
         want = "buy_yes" if self.ta.art.direction == "up" else "buy_no"
         if d.action != "abstain" and (not signal or d.action != want):
             # the paper trades only when the classifier says 1 for its direction
@@ -379,19 +388,32 @@ class LiveEngine:
             p_cal, p_base = self.basis.adjust(p_cal, vt, mu, sd), self.basis.adjust(p_base, vt, mu, sd)
             bx = {"p_cal_adj": p_cal, "p_base_adj": p_base, "kx_basis_bps": self.basis.current(wid),
                   "kx_basis_mu_bps": mu, "kx_basis_sd_bps": sd, "kx_basis_src": src, "kx_comp": comp, "kx_comp_n": nv}
-        dec = self.decision.decide(p_cal, bid, ask, snap["tau_s"], wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz)
+        sec = None
+        if any(e is not None and e.secure_only for e in (self.decision, self.shadow, self.ta_engine)):
+            # one check of the market for every strategy in secure-only mode (secure.py)
+            from .secure import check as secure_check
+
+            sec = secure_check(self.secure_cfg, snap, pv, p_cal, p_base, bid, ask, reasons,
+                               bx.get("kx_basis_mu_bps", 0.0), bx.get("kx_basis_sd_bps", 0.0),
+                               bx.get("kx_comp", math.nan), int(bx.get("kx_comp_n", 0) or 0))
+            self.secure_last = dict(sec.public(), window_id=wid, tau_s=snap["tau_s"])
+            bx = dict(bx, secure_reason=sec.reason, secure_z=sec.z, secure_margin_bps=sec.margin_bps, secure_q=sec.q)
+        dec = self.decision.decide(p_cal, bid, ask, snap["tau_s"], wid, t, safe_mode=bool(reasons), bid_size=bsz, ask_size=asz,
+                                   secure=sec)
         self.decision.fill(dec, wid, t, p_cal)
         # the formula benchmark is not blocked by model-only safe-mode reasons
         sh_reasons = [x for x in reasons if x not in ("model_feed_mismatch", "nan_features", "non_finite_prob")]
-        dec_b = self.shadow.decide(p_base, bid, ask, snap["tau_s"], wid, t, safe_mode=bool(sh_reasons), bid_size=bsz, ask_size=asz)
+        dec_b = self.shadow.decide(p_base, bid, ask, snap["tau_s"], wid, t, safe_mode=bool(sh_reasons), bid_size=bsz, ask_size=asz,
+                                   secure=sec)
         self.shadow.fill(dec_b, wid, t, p_base)
         strategies = [("model", dec, p_cal), ("formula", dec_b, p_base)]
-        dec_t = self._ta_decide(snap, t, wid, bid, ask, bsz, asz, sh_reasons)
+        dec_t = self._ta_decide(snap, t, wid, bid, ask, bsz, asz, sh_reasons, sec)
         if dec_t is not None:
             strategies.append(("ta", dec_t[0], dec_t[1]))
         for strat, d, pp in strategies:
             if d.action != "abstain":
                 self._log_fill({"kind": "fill", "strategy": strat, "ts": t, "window_id": wid, "side": d.action,
+                                "secure": d.reason == "secure",
                                 "contracts": d.contracts, "cost": d.cost, "edge": d.edge, "p": pp, "mkt_bid": bid,
                                 "mkt_ask": ask, "bid_size": bsz, "ask_size": asz, "tau_s": snap["tau_s"], **bx,
                                 "ticker": (getattr(self.quotes, "book", None) or {}).get("ticker")})
@@ -532,7 +554,7 @@ class LiveEngine:
             self.bets.append({"ts": rec.get("ts"), "window_id": rec.get("window_id"), "ticker": rec.get("ticker"),
                               "strategy": rec.get("strategy"), "side": rec.get("side"), "contracts": k, "price": c,
                               "stake": k * c if c is not None else None, "edge": rec.get("edge"), "p": rec.get("p"),
-                              "status": "open", "pnl": None})
+                              "status": "open", "pnl": None, "secure": bool(rec.get("secure"))})
         elif kind == "settle":
             for b in reversed(self.bets):
                 if b["strategy"] == rec.get("strategy") and b["window_id"] == rec.get("window_id") and b["status"] == "open":
@@ -581,7 +603,8 @@ class LiveEngine:
             except OSError:
                 self._model_sha = "?"
         model = f"{self.model_path} sha256:{getattr(self, '_model_sha', '')}" if self.model_path else ""
-        return {"decision": asdict(self.dcfg), "model": model, "quotes": getattr(self.quotes, "name", ""),
+        sec = {"secure": self.secure_cfg.to_dict()} if self.dcfg.after_target == "secure" else {}
+        return {"decision": asdict(self.dcfg), **sec, "model": model, "quotes": getattr(self.quotes, "name", ""),
                 "strike_rule": self.ecfg.strike_rule, **({"strike": "kalshi_official"} if self.official else {}),
                 **({"settlement_basis": self.basis.config()} if self.basis is not None else {}),
                 **({"composite": self.composite.config()} if self.composite is not None else {})}
@@ -615,10 +638,16 @@ class LiveEngine:
             return "paper account reset (old state kept as paper_state.json.reset-*)"
         with open(self.paper_path) as f:
             st = json.load(f)
-        if st["config"] != self._paper_config():
+        if st["config"] != self._paper_config() and self.lcfg.upgrade_rules:
+            self._log_fill({"kind": "rules_change", "ts": self.clock.now_ns(), "old": st["config"], "new": self._paper_config()})
+            upgraded = True
+        else:
+            upgraded = False
+        if st["config"] != self._paper_config() and not upgraded:
             raise SystemExit(
                 f"{self.paper_path} was created with different rules or model:\n  saved:   {st['config']}\n  now:     {self._paper_config()}\n"
-                "Changing the rules mid-test invalidates it. Use another --out directory for a new test, or --reset-paper.")
+                "Changing the rules mid-test invalidates it. Use another --out directory for a new test, --reset-paper to start over,\n"
+                "or --upgrade-rules to keep the balances under the new rules (logged in paper_fills.jsonl).")
         self.decision.load_state(st["model"])
         self.shadow.load_state(st["formula"])
         self.live_scores.update(st.get("live_scores", {}))
@@ -629,7 +658,7 @@ class LiveEngine:
             # the TA account is separate: a new or retrained TA model starts its own
             # account without invalidating the model / formula test
             t = st.get("ta") or {}
-            if t.get("config") == self._ta_config():
+            if t.get("config") == self._ta_config() or (upgraded and t.get("state")):
                 self.ta_engine.load_state(t["state"])
                 ta_msg = f", TA ${self.ta_engine.bankroll:,.2f}"
             else:
@@ -637,7 +666,10 @@ class LiveEngine:
                 ta_msg = "; TA strategy: new account (new or retrained TA model)"
                 self._log_fill({"kind": "reset_ta", "ts": self.clock.now_ns()})
         self._replay_bets()
-        return f"paper account restored from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}{ta_msg}"
+        if upgraded:
+            self.save_paper()
+        up = " (rules upgraded, balances kept)" if upgraded else ""
+        return f"paper account restored{up} from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}{ta_msg}"
 
     # ---- auxiliary tasks -----------------------------------------------------
     async def resync_loop(self) -> None:
@@ -785,6 +817,9 @@ class LiveEngine:
                                        **({"ta": self.ta_engine.paused_until} if self.ta_engine is not None else {})},
                       "tp_ref": {"model": self.decision.tp_ref, "formula": self.shadow.tp_ref,
                                  **({"ta": self.ta_engine.tp_ref} if self.ta_engine is not None else {})},
+                      "secure_only": {"model": self.decision.secure_only, "formula": self.shadow.secure_only,
+                                      **({"ta": self.ta_engine.secure_only} if self.ta_engine is not None else {})},
+                      "secure_last": self.secure_last or None, "secure_rules": self.secure_cfg.to_dict(),
                       "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1],
                       "ta": ({"bankroll": self.ta_engine.bankroll, "max_dd": self.ta_engine.max_dd,
                               "open": sum(len(v) for v in self.ta_engine.open.values()), "halted": self.ta_engine.halted,
@@ -1035,6 +1070,7 @@ def main(argv=None) -> None:
                     help="market prices for paper bets: kalshi (KXBTC15M, read-only, default), none, proxy (demo only)")
     ap.add_argument("--kalshi-base", default=None, help="override the Kalshi API base URL (testing)")
     ap.add_argument("--reset-paper", action="store_true", help="start a new paper account in --out (keeps the old file)")
+    ap.add_argument("--upgrade-rules", action="store_true", help="keep the saved paper balances when the rules changed (logged as rules_change)")
     ap.add_argument("--ta-model", default=None, help="TA strategy artifact (default artifacts_ta/ta_model.pkl if it exists)")
     ap.add_argument("--no-ta", action="store_true", help="do not run the TA strategy")
     ap.add_argument("--no-basis", action="store_true", help="Kalshi: no strike-gap filter and no Coinbase vs index correction")
@@ -1066,7 +1102,7 @@ def main(argv=None) -> None:
     model = ProbabilityModel.load(a.model)
     kalshi_live = not a.sim and a.quotes == "kalshi"
     lcfg = LiveConfig(cadence_s=a.cadence, dashboard=not a.no_dashboard, out_dir=a.out,
-                      persist_paper=kalshi_live, reset_paper=a.reset_paper,
+                      persist_paper=kalshi_live, reset_paper=a.reset_paper, upgrade_rules=a.upgrade_rules,
                       settlement_basis=not a.no_basis, composite=not a.no_composite)
     os.makedirs(a.out, exist_ok=True)
 

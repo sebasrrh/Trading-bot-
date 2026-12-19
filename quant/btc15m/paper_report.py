@@ -99,6 +99,12 @@ def main(argv=None) -> int:
         print(f"{strat:<8}: {len(s)} bets ({yes} YES / {len(s) - yes} NO), won {won} ({won / len(s):.0%}), "
               f"staked ${staked:,.2f}, P&L ${pnl:+,.2f} ({pnl / staked:+.1%} of stake)")
         print(f"          P&L on windows we agreed with Kalshi ${p_a:+,.2f}; on the {n_b} we disagreed ${p_b:+,.2f}")
+        sec_w = {f["window_id"] for f in fills if f.get("kind") == "fill" and f.get("strategy") == strat and f.get("secure")}
+        sb = [f for f in s if f["window_id"] in sec_w]
+        if sb:
+            sp = sum(f["pnl"] for f in sb)
+            print(f"          secure-only bets (after the +$150 level): {len(sb)}, won {sum(f['pnl'] > 0 for f in sb)}, "
+                  f"lost {sum(f['pnl'] <= 0 for f in sb)}, P&L ${sp:+,.2f}")
         avg_price = sum(f["cost"] for f in s) / len(s)
         print(f"          average price paid {avg_price * 100:.1f}c per contract (fees and slippage included)")
         # by how long before the close the bet was placed (tau from the fill record)

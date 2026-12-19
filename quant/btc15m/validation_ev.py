@@ -198,6 +198,13 @@ class DecisionConfig:
     #: take_profit_pause_s; the reference then moves to that level (0 = off)
     take_profit_usd: float = 0.0
     take_profit_pause_s: float = 0.0
+    #: what reaching the take-profit level does: 'pause' (no bets for
+    #: take_profit_pause_s) or 'secure' (from then on only bets that pass
+    #: secure.check, at most secure_max_frac of the bankroll per window, edge
+    #: at least secure_min_edge; a losing secure bet pauses for take_profit_pause_s)
+    after_target: str = "pause"
+    secure_max_frac: float = 0.02
+    secure_min_edge: float = 0.01
 
 
 def kalshi_paper_config(**kw) -> "DecisionConfig":
@@ -205,7 +212,7 @@ def kalshi_paper_config(**kw) -> "DecisionConfig":
     base = dict(edge_threshold=0.03, slippage=0.005, kelly_alpha=0.25, max_frac_per_window=0.05, daily_dd_cap=1.0,
                 tau_min_s=30.0, tau_max_s=870.0, max_entries_per_window=1, initial_bankroll=1000.0,
                 integer_contracts=True, fee_rounding="per_order_cent",
-                take_profit_usd=150.0, take_profit_pause_s=12 * 3600.0)
+                take_profit_usd=150.0, take_profit_pause_s=12 * 3600.0, after_target="secure")
     base.update(kw)
     return DecisionConfig(**base)
 
@@ -236,6 +243,8 @@ class DecisionEngine:
         self.fills: List[dict] = []
         self.tp_ref = self.bankroll  # take-profit reference level
         self.paused_until = 0  # ns; no new bets before this
+        self.secure_only = False  # after the take-profit level (after_target='secure')
+        self.secure_since = 0  # ns
 
     def fee(self, c: float) -> float:
         if self.cfg.fee_model == "pq":
@@ -256,7 +265,9 @@ class DecisionEngine:
         return self.fee(min(price, 0.999)) * k
 
     def decide(self, p: float, bid: float, ask: float, tau_s: float, wid: int, ts: int, safe_mode: bool = False,
-               bid_size: float = math.nan, ask_size: float = math.nan) -> Decision:
+               bid_size: float = math.nan, ask_size: float = math.nan, secure=None) -> Decision:
+        """``secure``: a secure.SecureCheck for this tick; only used (and then
+        required) once the account is in secure-only mode."""
         c = self.cfg
         self._roll_day(ts)
         if safe_mode:
@@ -271,20 +282,33 @@ class DecisionEngine:
             return Decision("abstain", "take_profit_pause")
         if self.entries.get(wid, 0) >= c.max_entries_per_window:
             return Decision("abstain", "window_cap")
+        secure_mode = self.secure_only
+        if secure_mode:
+            if secure is None or not secure.ok:
+                return Decision("abstain", "not_secure:" + (secure.reason if secure is not None else "no_check"))
+            # the conservative probability of the secure side replaces the model's
+            p = secure.q if secure.side == "buy_yes" else 1.0 - secure.q
+        thr = c.secure_min_edge if secure_mode else c.edge_threshold
         cy = ask + c.slippage
         cy += self.fee(min(cy, 0.999))
         cn = (1.0 - bid) + c.slippage
         cn += self.fee(min(cn, 0.999))
         ey, en = p - cy, (1.0 - p) - cn
-        if ey >= en:
+        if secure_mode:
+            yes = secure.side == "buy_yes"
+        else:
+            yes = ey >= en
+        if yes:
             side, q, cost, edge = "buy_yes", p, cy, ey
         else:
             side, q, cost, edge = "buy_no", 1.0 - p, cn, en
-        if cost >= 1.0 or edge < c.edge_threshold:
+        if cost >= 1.0 or edge < thr:
             return Decision("abstain", "edge_below_threshold", edge, cost)
         f_star = (q - cost) / (1.0 - cost)
-        room = c.max_frac_per_window - self.window_frac.get(wid, 0.0)
-        frac = max(0.0, min(c.kelly_alpha * f_star, room))
+        cap = min(c.max_frac_per_window, c.secure_max_frac) if secure_mode else c.max_frac_per_window
+        room = cap - self.window_frac.get(wid, 0.0)
+        # near-certain bets: Kelly would stake almost everything, so a flat cap
+        frac = max(0.0, room if secure_mode else min(c.kelly_alpha * f_star, room))
         if frac <= 0:
             return Decision("abstain", "window_cap", edge, cost)
         stake = frac * self.bankroll
@@ -301,10 +325,10 @@ class DecisionEngine:
             px = min((ask if side == "buy_yes" else 1.0 - bid) + c.slippage, 0.999)
             cost = px + self.order_fee(px, k) / k
             edge = q - cost
-            if edge < c.edge_threshold:
+            if edge < thr:
                 return Decision("abstain", "edge_below_threshold", edge, cost)
             frac = k * cost / self.bankroll
-        return Decision(side, "edge", edge, cost, frac, k, k * edge)
+        return Decision(side, "secure" if secure_mode else "edge", edge, cost, frac, k, k * edge)
 
     # ---- persistence (multi-week paper tests survive restarts) -------------
     def to_state(self) -> dict:
@@ -312,7 +336,8 @@ class DecisionEngine:
                 "day_start": self.day_start, "halted": self.halted,
                 "open": {str(k): v for k, v in self.open.items()}, "entries": {str(k): v for k, v in self.entries.items()},
                 "window_frac": {str(k): v for k, v in self.window_frac.items()}, "n_fills": len(self.fills),
-                "tp_ref": self.tp_ref, "paused_until": self.paused_until}
+                "tp_ref": self.tp_ref, "paused_until": self.paused_until, "secure_only": self.secure_only,
+                "secure_since": self.secure_since}
 
     def load_state(self, st: dict) -> None:
         self.bankroll, self.peak, self.max_dd = st["bankroll"], st["peak"], st["max_dd"]
@@ -322,20 +347,30 @@ class DecisionEngine:
         self.window_frac = {int(k): v for k, v in st["window_frac"].items()}
         self.tp_ref = st.get("tp_ref", self.cfg.initial_bankroll)
         self.paused_until = int(st.get("paused_until", 0))
+        self.secure_only = bool(st.get("secure_only", False))
+        self.secure_since = int(st.get("secure_since", 0))
+        if not self.secure_only and self.cfg.after_target == "secure" and self.paused_until > 0:
+            # account saved under the 'pause' rule (12 h pause after the target;
+            # in secure mode a pause only follows a secure loss, so secure_only is
+            # already set): it reached the target, so it continues secure-only
+            self.secure_only, self.secure_since, self.paused_until = True, self.paused_until, 0
 
     def fill(self, d: Decision, wid: int, ts: int, p: float) -> None:
         if d.action == "abstain":
             return
-        self.open.setdefault(wid, []).append({"side": d.action, "cost": d.cost, "k": d.contracts, "ts": ts, "p": p, "edge": d.edge})
+        self.open.setdefault(wid, []).append({"side": d.action, "cost": d.cost, "k": d.contracts, "ts": ts, "p": p, "edge": d.edge,
+                                              **({"secure": True} if d.reason == "secure" else {})})
         self.entries[wid] = self.entries.get(wid, 0) + 1
         self.window_frac[wid] = self.window_frac.get(wid, 0.0) + d.frac
 
     def settle(self, wid: int, y: int, ts: int) -> float:
         pnl = 0.0
+        secure_loss = False
         for pos in self.open.pop(wid, []):
             win = (y == 1) if pos["side"] == "buy_yes" else (y == 0)
             v = pos["k"] * ((1.0 - pos["cost"]) if win else -pos["cost"])
             pnl += v
+            secure_loss |= bool(pos.get("secure")) and not win
             self.fills.append(dict(pos, window_id=wid, y=y, pnl=v))
         self.entries.pop(wid, None)
         self.window_frac.pop(wid, None)
@@ -346,8 +381,14 @@ class DecisionEngine:
         if self.bankroll < self.day_start * (1.0 - self.cfg.daily_dd_cap):
             self.halted = True
         c = self.cfg
-        if c.take_profit_usd > 0 and self.bankroll - self.tp_ref >= c.take_profit_usd:
+        if secure_loss:
+            # a 'secure' bet lost: the checks do not fit this market; stop for a while
             self.paused_until = int(ts + c.take_profit_pause_s * NS_PER_S)
+        if c.take_profit_usd > 0 and not self.secure_only and self.bankroll - self.tp_ref >= c.take_profit_usd:
+            if c.after_target == "secure":
+                self.secure_only, self.secure_since = True, int(ts)
+            else:
+                self.paused_until = int(ts + c.take_profit_pause_s * NS_PER_S)
             self.tp_ref = self.bankroll
         return pnl
 

@@ -115,7 +115,18 @@ How the test works:
 - **Fills.** Buys YES at the YES ask or NO at the NO ask (1 − YES bid), never more contracts than the visible size, in whole contracts, plus Kalshi's taker fee `ceil(0.07 · C · P · (1 − P))` rounded up to the cent per order, plus 0.5¢ slippage.
 - **Settlement.** Only on Kalshi's official result (`GET /markets/{ticker}`), never on our own price.
 - **Benchmark.** The same rules also bet on the simple formula (`p_base`). The model is only worth something if it beats the formula and Kalshi's own price (Brier on the same snapshots).
-- **Rules, fixed for the whole test:** $1,000 start, bet only with at least 3 points of edge after fees, quarter Kelly, at most 5 % of the bankroll per window, one entry per window, entries between 30 s and 870 s before close. No daily stop: each account runs until its bankroll is too small to buy one contract. Take-profit pause: once an account is $150 above its reference (the start, then the level at its last pause), it places no new bets for 12 hours; open bets still settle. Each account (model, formula, TA) pauses on its own. Run it for 2 to 4 weeks without changing anything.
+- **Rules, fixed for the whole test:** $1,000 start, bet only with at least 3 points of edge after fees, quarter Kelly, at most 5 % of the bankroll per window, one entry per window, entries between 30 s and 870 s before close. No daily stop: each account runs until its bankroll is too small to buy one contract. Secure bets only after +$150: once an account is $150 above its start, it keeps betting, but only on bets that pass every check in `secure.py`, and each account (model, formula, TA) switches on its own:
+  - Clean state: fresh feeds, Kalshi's official strike, our strike close to it.
+  - Late in the window: 30 s to 5 min left.
+  - Far from the strike: at least 4 standard deviations away for the time left, using the largest recent volatility doubled and the index correction's uncertainty.
+  - Prices agree: Coinbase, the multi-exchange composite (at least 2 other venues live) and the index-adjusted price are all on the same side, at least 8 bps from the strike.
+  - Models agree: the model and the formula both give that side at least 97 %.
+  - The market agrees: Kalshi's price for that side is at least 80 cents.
+  - Still worth it: at least 1 cent of edge per contract after fees, using the most cautious of the probabilities.
+
+  A secure bet stakes at most 2 % of the bankroll. If one loses, that account pauses 12 hours (the checks did not fit that market) and then continues in secure-only mode. No bet is certain: these are bets where the outcome is nearly decided, and the dashboard shows which check failed on every tick. `after_target="pause"` brings back the old rule (12 hours with no bets).
+
+  Run it for 2 to 4 weeks without changing anything. To keep an account's balances after a rule change, start once with `--upgrade-rules`: the change is written to `paper_fills.jsonl`, and an account that was paused under the old rule continues in secure-only mode.
 
 The dashboard lists every paper bet (YES or NO, contracts, price, amount staked, result and P&L), and the Decision tile shows the bet taken in the current window. The paper account is kept in `live_out/paper_state.json` and every fill in `live_out/paper_fills.jsonl`, so a restart continues the same test. If the rules or the model file change, the bot refuses to continue that account: use a new `--out` folder, or `--reset-paper` to start over. `--quotes proxy` uses our own synthetic quotes instead of Kalshi, `--quotes none` turns quotes off, and `--kalshi-base URL` points at another API host.
 
