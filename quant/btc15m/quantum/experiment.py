@@ -37,7 +37,9 @@ from typing import Dict, List
 import numpy as np
 
 from .circuits import CircuitConfig, gradient_variance
-from .evaluation import EvalConfig, ModelSpec, SVMCal, _Q, _Sk, _Tuned, compare, evaluate, logreg, public
+from .ensemble import disagreement, ensemble
+from .evaluation import (EvalConfig, ModelSpec, SVMCal, _Q, _Sk, _Tuned, compare, evaluate, logreg, progress_line, public,
+                         splits_for)
 from .features import build, fingerprint
 from .quantum_kernel import KernelConfig, QuantumGram
 from .vqc import QNNClassifier, TrainConfig, VQCClassifier
@@ -162,7 +164,29 @@ def _lgb(seed, n=200, leaves=15):
 
 
 PAIRS = [("vqc", "mlp_pca"), ("vqc", "logistic_pca"), ("qsvm_zz", "rbf_svm_pca"), ("qsvm_zz", "poly_svm_pca"),
-         ("qsvm_angle", "rbf_svm_pca"), ("qnn", "xgboost_pca"), ("qnn", "lightgbm_pca"), ("qnn", "lightgbm_full")]
+         ("qsvm_angle", "rbf_svm_pca"), ("qnn", "xgboost_pca"), ("qnn", "lightgbm_pca"), ("qnn", "lightgbm_full"),
+         ("ensemble_all", "ensemble_classical")]
+
+QUANTUM_MEMBERS = ["vqc", "qnn", "qsvm_zz"]
+CLASSICAL_MEMBERS = ["xgboost_full", "lightgbm_full", "logistic_full", "mlp_pca", "rbf_svm_pca"]
+
+
+def add_ensembles(res: Dict[str, dict], df, cfg: EvalConfig, holdout: bool, progress: bool = True) -> Dict:
+    """Adds ensemble_all (quantum + classical) and ensemble_classical to
+    ``res`` in place; returns the members' disagreement statistics."""
+    splits = splits_for(len(df), cfg, holdout)
+    rv_cut = np.nanpercentile(df["rv_60"].to_numpy()[splits[0][0]], [33.3, 66.7])
+    cls = [m for m in CLASSICAL_MEMBERS if m in res]
+    allm = [m for m in QUANTUM_MEMBERS if m in res] + cls
+    if len(cls) >= 2:
+        res["ensemble_classical"] = ensemble(res, cls, df, cfg, rv_cut, "ensemble_classical", "ensemble")
+    if len(allm) > len(cls) and len(allm) >= 2:
+        res["ensemble_all"] = ensemble(res, allm, df, cfg, rv_cut, "ensemble_all", "ensemble")
+    if progress:
+        for k in ("ensemble_classical", "ensemble_all"):
+            if k in res:
+                print(progress_line(k, res[k]), flush=True)
+    return disagreement(res, allm) if len(allm) >= 2 else {}
 
 
 # ---------------------------------------------------------------------------
@@ -184,12 +208,14 @@ def run(a) -> dict:
     sp = specs(a)
     print("walk-forward (development part):", flush=True)
     wf = evaluate(sp, df, cfg, a.qubits)
+    dis = add_ensembles(wf, df, cfg, holdout=False)
     todo = [(qn, cn) for qn, cn in PAIRS if qn in wf and cn in wf]
     pairs = {f"{qn} vs {cn}": compare(wf[qn], wf[cn], cfg, n_tests=len(todo)) for qn, cn in todo}
     hold = {}
     if a.holdout:
         print("final untouched holdout (scored once):", flush=True)
         hold = evaluate(sp, df, cfg, a.qubits, holdout=True)
+        add_ensembles(hold, df, cfg, holdout=True)
     bp = {f"{n}q_{L}L": gradient_variance(CircuitConfig(n_qubits=n, layers=L, entangle=a.entangle), n_draws=48, seed=a.seed)
           for n in (2, 4, 6, 8) for L in (2, 6)}
     rep = {
@@ -199,7 +225,7 @@ def run(a) -> dict:
                  "last_ts": int(df["ts"].iloc[-1]), "label_counts": {str(k): int(v) for k, v in counts.items()}},
         "config": {k: v for k, v in vars(a).items()}, "eval": vars(cfg) | {"thr_grid_bps": list(cfg.thr_grid_bps)},
         "env": {"python": platform.python_version(), "numpy": np.__version__, "platform": platform.platform()},
-        "walk_forward": public(wf), "pairs": pairs, "holdout": public(hold) if hold else None,
+        "walk_forward": public(wf), "pairs": pairs, "disagreement": dis, "holdout": public(hold) if hold else None,
         "barren_plateau_grad_var": bp, "runtime_s": time.perf_counter() - t0,
     }
     rep["fingerprint"] = hashlib.sha256(json.dumps(rep["config"], sort_keys=True, default=str).encode()
@@ -238,6 +264,8 @@ def markdown_pairs(rep: dict) -> str:
         lines.append(f"| {k} | {v['logloss_diff_mean']:+.4f} ({ci[0]:+.4f}, {ci[1]:+.4f}) | {v['net_diff_bps_per_row']:+.2f} "
                      f"({cn[0]:+.2f}, {cn[1]:+.2f}) | {v['folds_quantum_better']} | {v['class']}: {CLASS_TEXT[v['class']]}"
                      f"{' (' + CLASS_TEXT_CONTROL + ')' if k.startswith('qsvm_angle') else ''} |")
+    lines.append("")
+    lines.append("ensemble_all vs ensemble_classical: positive = adding the quantum members helps.")
     return "\n".join(lines)
 
 
@@ -260,6 +288,16 @@ def markdown(rep: dict) -> str:
         for k, v in rep["holdout"].items():
             t = v["trading"]
             out.append(f"| {k} | {v['log_loss_pooled']:.4f} | {t['trades']} | {t['mean_net_bps_per_trade']:+.2f} | {t['sharpe']:+.2f} |")
+        out.append("")
+    dis = rep.get("disagreement") or {}
+    if dis:
+        out += ["## Ensemble", "", f"Members: {', '.join(dis['members'])}.",
+                f"All members agree on the sign of E[R] on {dis['share_all_agree_on_sign'] * 100:.1f} % of rows; "
+                f"mean pairwise correlation of E[R] {dis['mean_pairwise_corr_expected_return']:+.3f}.", ""]
+        for k in ("ensemble_all", "ensemble_classical"):
+            d = rep["walk_forward"].get(k, {}).get("describe", {})
+            if d:
+                out.append(f"- {k}: calibration {d.get('calibration')}, last-fold weights {d.get('weights')}")
         out.append("")
     out += ["## Barren-plateau check", "", "Variance of d<Z0>/d theta0 over random parameters (shrinks exponentially on a plateau):", ""]
     out += [f"- {k}: {v:.2e}" for k, v in rep["barren_plateau_grad_var"].items()]

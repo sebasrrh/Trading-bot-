@@ -165,12 +165,16 @@ def test_experiment_end_to_end_small(tmp_path):
     from btc15m.quantum.experiment import main
 
     main(["--synthetic", "signal", "--days", "8", "--out", str(tmp_path), "--epochs", "2", "--folds", "2",
-          "--models", "vqc,qsvm_zz,logistic_pca,rbf_svm_pca", "--no-holdout"])
+          "--models", "vqc,qsvm_zz,logistic_pca,rbf_svm_pca,mlp_pca", "--no-holdout"])
     import json
 
     rep = json.load(open(tmp_path / "quantum_report.json"))
-    assert set(rep["walk_forward"]) == {"vqc", "qsvm_zz", "logistic_pca", "rbf_svm_pca"}
-    assert {"vqc vs logistic_pca", "qsvm_zz vs rbf_svm_pca"} <= set(rep["pairs"])
+    assert set(rep["walk_forward"]) == {"vqc", "qsvm_zz", "logistic_pca", "rbf_svm_pca", "mlp_pca",
+                                        "ensemble_all", "ensemble_classical"}
+    assert {"vqc vs logistic_pca", "qsvm_zz vs rbf_svm_pca", "ensemble_all vs ensemble_classical"} <= set(rep["pairs"])
+    w = rep["walk_forward"]["ensemble_all"]["describe"]["weights"]
+    assert set(w) == {"vqc", "qsvm_zz", "rbf_svm_pca", "mlp_pca"} and abs(sum(w.values()) - 1) < 1e-3
+    assert 0 <= rep["disagreement"]["share_all_agree_on_sign"] <= 1
     assert all(v["class"] in "ABCD" for v in rep["pairs"].values())
     assert rep["data"]["fingerprint"] and rep["fingerprint"] and (tmp_path / "quantum_report.md").exists()
     # reproducible: same inputs, same results
@@ -226,3 +230,69 @@ def test_hawkes_signal_study_runs_on_recorded_format():
     res = signal_study(ev, preset_config("kalshi_spot"), betas=(1.0, 10.0))
     assert "error" not in res, res.get("error")
     assert {"obi", "hawkes", "both", "constant", "hawkes_vs_obi"} <= set(res) and res["fit"]["n_events"] > 2000
+
+
+def test_stack_weights_prefer_the_informative_member_and_calibration_helps():
+    from btc15m.quantum.ensemble import choose_calibration, stack_weights, to_three
+
+    rng = np.random.default_rng(0)
+    n = 3000
+    y = rng.integers(0, 3, n)
+    good = np.full((n, 3), 0.15)
+    good[np.arange(n), y] = 0.7
+    noise = rng.dirichlet(np.ones(3), n)
+    w = stack_weights([good, noise], y)
+    assert w[0] > 0.8 and abs(w.sum() - 1) < 1e-9
+    # binary members become three-class with the neutral share
+    p3 = to_three(np.array([[0.2, 0.8]]), np.array([0, 1]), 0.3)
+    assert np.allclose(p3, [[0.14, 0.56, 0.3]])
+    # an over-confident forecaster is better after calibration
+    over = np.full((n, 3), 0.005)
+    hit = rng.random(n) < 0.5
+    lab = np.where(hit, y, (y + 1) % 3)
+    over[np.arange(n), lab] = 0.99
+    method, cal, scores = choose_calibration(over, y)
+    assert method != "none" and scores[method] < scores["none"]
+
+
+def test_paper_ledger_freeze_forward_outcome_and_tamper(tmp_path):
+    import json
+
+    from btc15m.quantum import paper
+    from btc15m.quantum.features import NS_MIN
+
+    out = str(tmp_path)
+    paper.main(["freeze", "--synthetic", "signal", "--days", "6", "--out", out, "--models",
+                "vqc,logistic_full", "--epochs", "1"])
+    man, man_sha, models = paper.load_frozen(out)
+    assert set(models) == {"vqc", "logistic_full"} and len(man_sha) == 64
+    bars = synthetic_minutes(8, "signal", seed=11)
+    keys = sorted(bars)
+    # pretend "now" is 30 s after a boundary, with candles up to that boundary only
+    b = keys[-1] - keys[-1] % (15 * NS_MIN) - 60 * NS_MIN
+    past = {k: v for k, v in bars.items() if k < b}
+    r1 = paper.step(out, past, b + 30_000_000_000)
+    assert r1 == {"predictions": 2, "outcomes": 0}
+    assert paper.step(out, past, b + 40_000_000_000) == {"predictions": 0, "outcomes": 0}  # idempotent
+    # 16 minutes later the window has closed: outcomes are appended
+    later = {k: v for k, v in bars.items() if k < b + 16 * NS_MIN}
+    r2 = paper.step(out, later, b + 16 * NS_MIN + 30_000_000_000)
+    assert r2 == {"predictions": 2, "outcomes": 2}  # the next window's predictions, the first window's outcomes
+    path = tmp_path / "paper_ledger.jsonl"
+    ok, n, _ = paper.verify(str(path))
+    assert ok and n == 6
+    recs = [json.loads(x) for x in open(path)]
+    pred = recs[0]
+    for k in ("model_sha256", "manifest_sha256", "features_hash", "probs", "expected_return_bps", "threshold_bps",
+              "price_at_decision", "side", "window_start", "train_data_fingerprint"):
+        assert k in pred
+    assert pred["mode"] == "paper" and recs[4]["ref"] in {recs[0]["id"], recs[1]["id"]}
+    s = paper.summary(out)
+    assert s["ok"] and sum(v["resolved"] for v in s["models"].values()) == 2
+    # editing any earlier record breaks the chain, and the ledger refuses to append
+    lines = open(path).read().splitlines()
+    lines[0] = lines[0].replace('"mode":"paper"', '"mode":"PAPER"').replace('"mode": "paper"', '"mode": "PAPER"')
+    open(path, "w").write("\n".join(lines) + "\n")
+    assert not paper.verify(str(path))[0]
+    with pytest.raises(RuntimeError):
+        paper.Ledger(str(path))

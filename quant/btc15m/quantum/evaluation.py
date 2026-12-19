@@ -290,20 +290,30 @@ class _Q:
         return self.model.predict_proba(x)
 
 
+class _Identity:
+    def __call__(self, p):
+        return p
+
+
+class _Platt:
+    """Picklable Platt map (the frozen paper models store it)."""
+
+    def __init__(self, m) -> None:
+        self.m = m
+
+    def __call__(self, p):
+        l2 = np.log(np.clip(p, 1e-6, 1 - 1e-6) / np.clip(1 - p, 1e-6, 1))
+        return self.m.predict_proba(l2[:, None])[:, 1]
+
+
 def platt(p_val: np.ndarray, y_val: np.ndarray):
     """Platt scaling for a binary P(up): fitted on the validation slice."""
     from sklearn.linear_model import LogisticRegression
 
     lg = np.log(np.clip(p_val, 1e-6, 1 - 1e-6) / np.clip(1 - p_val, 1e-6, 1))
     if len(np.unique(y_val)) < 2:
-        return lambda p: p
-    m = LogisticRegression().fit(lg[:, None], y_val)
-
-    def f(p):
-        l2 = np.log(np.clip(p, 1e-6, 1 - 1e-6) / np.clip(1 - p, 1e-6, 1))
-        return m.predict_proba(l2[:, None])[:, 1]
-
-    return f
+        return _Identity()
+    return _Platt(LogisticRegression().fit(lg[:, None], y_val))
 
 
 # ---------------------------------------------------------------------------
@@ -317,6 +327,22 @@ def _class_means(R: np.ndarray, y: np.ndarray, classes: np.ndarray, target: str)
     return np.array([R[y == k].mean() if np.any(y == k) else 0.0 for k in classes])
 
 
+def score_split(pv: np.ndarray, pt: np.ndarray, classes: np.ndarray, target: str, df: pd.DataFrame,
+                tr, va, te, cfg: EvalConfig) -> dict:
+    """Trading rule and metrics for one split, from validation and test
+    probabilities (shared by single models and ensembles)."""
+    y = df[target].to_numpy(int)
+    R = df["R"].to_numpy(float)
+    mk = _class_means(R[tr], y[tr], classes, target)
+    cost = cfg.cost_bps * 1e-4
+    er_v, er_t = expected_return(pv, mk), expected_return(pt, mk)
+    best_thr = max(cfg.thr_grid_bps, key=lambda t: trade_returns(er_v, R[va], cost, t * 1e-4).sum())
+    net = trade_returns(er_t, R[te], cost, best_thr * 1e-4)
+    cm = classification_metrics(pt, y[te], classes)
+    return {"net": net, "ll": cm.pop("_ll_rows"), "cls": cm, "thr_bps": best_thr, "rows": te,
+            "p_max": float(np.mean(np.max(pt, axis=1))), "er": er_t}
+
+
 def run_split(spec: ModelSpec, df: pd.DataFrame, tr, va, te, cfg: EvalConfig, n_qubits: int) -> dict:
     X = df[list(FEATURES)].to_numpy(float)
     st = Standardizer().fit(X[tr])
@@ -325,7 +351,6 @@ def run_split(spec: ModelSpec, df: pd.DataFrame, tr, va, te, cfg: EvalConfig, n_
         pca = PCA(n_qubits).fit(Xs[tr])
         Xs = pca.transform(Xs)
     y = df[spec.target].to_numpy(int)
-    R = df["R"].to_numpy(float)
     m = spec.make()
     tracemalloc.start()
     t0 = time.perf_counter()
@@ -341,54 +366,63 @@ def run_split(spec: ModelSpec, df: pd.DataFrame, tr, va, te, cfg: EvalConfig, n_
         cal = platt(pv[:, 1], y[va])
         pv = np.stack([1 - cal(pv[:, 1]), cal(pv[:, 1])], axis=1)
         pt = np.stack([1 - cal(pt[:, 1]), cal(pt[:, 1])], axis=1)
-    mk = _class_means(R[tr], y[tr], classes, spec.target)
-    cost = cfg.cost_bps * 1e-4
-    er_v, er_t = expected_return(pv, mk), expected_return(pt, mk)
-    best_thr = max(cfg.thr_grid_bps, key=lambda t: trade_returns(er_v, R[va], cost, t * 1e-4).sum())
-    net = trade_returns(er_t, R[te], cost, best_thr * 1e-4)
-    cm = classification_metrics(pt, y[te], classes)
-    return {"net": net, "ll": cm.pop("_ll_rows"), "cls": cm, "thr_bps": best_thr, "fit_s": t_fit, "pred_s": t_pred,
-            "peak_mb": peak / 2 ** 20, "rows": te, "p_max": float(np.mean(np.max(pt, axis=1))),
-            "describe": spec.describe(m) if spec.describe else {}}
+    out = score_split(pv, pt, classes, spec.target, df, tr, va, te, cfg)
+    out.update(fit_s=t_fit, pred_s=t_pred, peak_mb=peak / 2 ** 20, describe=spec.describe(m) if spec.describe else {},
+               raw={"pv": pv, "pt": pt, "classes": classes, "tr": tr, "va": va, "te": te})
+    return out
+
+
+def splits_for(n: int, cfg: EvalConfig, holdout: bool):
+    dev, hold = dev_holdout(n, cfg)
+    if holdout:
+        n_va = int(len(dev) * cfg.val_frac)
+        tr = np.arange(0, len(dev) - n_va - cfg.embargo)
+        return [(tr, np.arange(len(dev) - n_va, len(dev)), hold)]
+    return list(walk_forward(len(dev), cfg))
+
+
+def summarize(name: str, family: str, target: str, inputs: str, res: List[dict], df: pd.DataFrame,
+              cfg: EvalConfig, rv_cut: np.ndarray) -> dict:
+    net = np.concatenate([r["net"] for r in res])
+    ll = np.concatenate([r["ll"] for r in res])
+    rows = np.concatenate([r["rows"] for r in res])
+    regime = np.digitize(df["rv_60"].to_numpy()[rows], rv_cut)
+    by_reg = {nm: trading_metrics(net[regime == i], cfg) | {"rows": int(np.sum(regime == i))}
+              for i, nm in enumerate(("low_vol", "mid_vol", "high_vol"))}
+    up_mkt = df["R"].to_numpy()[rows] > 0
+    return {
+        "family": family, "target": target, "inputs": inputs,
+        "folds": [{"thr_bps": r["thr_bps"], "fit_s": r.get("fit_s", 0.0), "pred_s": r.get("pred_s", 0.0),
+                   "peak_mb": r.get("peak_mb", 0.0), "log_loss": r["cls"]["log_loss"],
+                   "net_total_bps": float(r["net"].sum() * 1e4)} for r in res],
+        "classification": {k: float(np.mean([r["cls"][k] for r in res])) for k in res[0]["cls"]},
+        "log_loss_pooled": float(ll.mean()), "trading": trading_metrics(net, cfg), "by_vol_regime": by_reg,
+        "by_market_direction": {"up": trading_metrics(net[up_mkt], cfg), "down": trading_metrics(net[~up_mkt], cfg)},
+        "fit_s": float(sum(r.get("fit_s", 0.0) for r in res)), "pred_s": float(sum(r.get("pred_s", 0.0) for r in res)),
+        "peak_mb": float(max(r.get("peak_mb", 0.0) for r in res)), "confidence": float(np.mean([r["p_max"] for r in res])),
+        "describe": res[-1].get("describe", {}), "_net": net, "_ll": ll, "_fold_ll": [r["cls"]["log_loss"] for r in res],
+        "_rows": rows, "_er": np.concatenate([r["er"] for r in res]), "_splits": [r.get("raw") for r in res],
+    }
+
+
+def progress_line(name: str, r: dict) -> str:
+    t = r["trading"]
+    return (f"  {name:28s} logloss {r['log_loss_pooled']:.4f}  acc {r['classification']['accuracy']:.3f}"
+            f"  trades {t['trades']:5d}  net/trade {t['mean_net_bps_per_trade']:+7.2f} bps  sharpe {t['sharpe']:+.2f}"
+            f"  fit {r['fit_s']:.1f}s")
 
 
 def evaluate(specs: List[ModelSpec], df: pd.DataFrame, cfg: EvalConfig, n_qubits: int,
              holdout: bool = False, progress: bool = True) -> Dict[str, dict]:
-    """Walk-forward results per model (and the holdout when asked)."""
-    dev, hold = dev_holdout(len(df), cfg)
-    splits = list(walk_forward(len(dev), cfg))
-    if holdout:
-        n_va = int(len(dev) * cfg.val_frac)
-        tr = np.arange(0, len(dev) - n_va - cfg.embargo)
-        splits = [(tr, np.arange(len(dev) - n_va, len(dev)), hold)]
+    """Walk-forward results per model (or the holdout when asked)."""
+    splits = splits_for(len(df), cfg, holdout)
     out: Dict[str, dict] = {}
     rv_cut = np.nanpercentile(df["rv_60"].to_numpy()[splits[0][0]], [33.3, 66.7])
     for spec in specs:
         res = [run_split(spec, df, tr, va, te, cfg, n_qubits) for tr, va, te in splits]
-        net = np.concatenate([r["net"] for r in res])
-        ll = np.concatenate([r["ll"] for r in res])
-        rows = np.concatenate([r["rows"] for r in res])
-        rv = df["rv_60"].to_numpy()[rows]
-        regime = np.digitize(rv, rv_cut)
-        by_reg = {name: trading_metrics(net[regime == i], cfg) | {"rows": int(np.sum(regime == i))}
-                  for i, name in enumerate(("low_vol", "mid_vol", "high_vol"))}
-        up_mkt = df["R"].to_numpy()[rows] > 0
-        out[spec.name] = {
-            "family": spec.family, "target": spec.target, "inputs": spec.inputs,
-            "folds": [{"thr_bps": r["thr_bps"], "fit_s": r["fit_s"], "pred_s": r["pred_s"], "peak_mb": r["peak_mb"],
-                       "log_loss": r["cls"]["log_loss"], "net_total_bps": float(r["net"].sum() * 1e4)} for r in res],
-            "classification": {k: float(np.mean([r["cls"][k] for r in res])) for k in res[0]["cls"]},
-            "log_loss_pooled": float(ll.mean()), "trading": trading_metrics(net, cfg), "by_vol_regime": by_reg,
-            "by_market_direction": {"up": trading_metrics(net[up_mkt], cfg), "down": trading_metrics(net[~up_mkt], cfg)},
-            "fit_s": float(sum(r["fit_s"] for r in res)), "pred_s": float(sum(r["pred_s"] for r in res)),
-            "peak_mb": float(max(r["peak_mb"] for r in res)), "confidence": float(np.mean([r["p_max"] for r in res])),
-            "describe": res[-1]["describe"], "_net": net, "_ll": ll, "_fold_ll": [r["cls"]["log_loss"] for r in res],
-        }
+        out[spec.name] = summarize(spec.name, spec.family, spec.target, spec.inputs, res, df, cfg, rv_cut)
         if progress:
-            t = out[spec.name]["trading"]
-            print(f"  {spec.name:28s} logloss {out[spec.name]['log_loss_pooled']:.4f}  acc {out[spec.name]['classification']['accuracy']:.3f}"
-                  f"  trades {t['trades']:5d}  net/trade {t['mean_net_bps_per_trade']:+7.2f} bps  sharpe {t['sharpe']:+.2f}"
-                  f"  fit {out[spec.name]['fit_s']:.1f}s", flush=True)
+            print(progress_line(spec.name, out[spec.name]), flush=True)
     return out
 
 

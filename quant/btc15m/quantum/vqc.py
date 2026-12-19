@@ -33,6 +33,9 @@ class TrainConfig:
     patience: int = 5
     seed: int = 0
     shots: int = 0  # 0 = exact expectations; >0 = finite-shot estimates at inference
+    # global depolarizing channel at inference, rho -> (1 - noise) rho + noise I / 2^n:
+    # every <Z_i> shrinks by (1 - noise); a crude stand-in for hardware noise
+    noise: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -131,6 +134,7 @@ class VQCClassifier:
             z = sim.z_from_probs(p, self.circ.n_qubits)
         else:
             z = sim.expect_z(psi)
+        z = z * (1.0 - self.tc.noise)
         pu = self._p(z, self.w)
         return np.stack([1 - pu, pu], axis=1)
 
@@ -210,8 +214,13 @@ class QNNClassifier:
             p2 = p.reshape(len(xs), 2, 2, -1).sum(axis=3)
             out = np.empty((len(xs), 3))
             out[:, UP], out[:, DOWN], out[:, NEUTRAL] = p2[:, 0, 0], p2[:, 0, 1], p2[:, 1, 0] + p2[:, 1, 1]
-            return out
-        return self._class_probs(xs, self.theta)
+        else:
+            out = self._class_probs(xs, self.theta)
+        if self.tc.noise > 0:  # maximally mixed state: 1/4 UP, 1/4 DOWN, 1/2 NEUTRAL
+            mixed = np.zeros(3)
+            mixed[UP], mixed[DOWN], mixed[NEUTRAL] = 0.25, 0.25, 0.5
+            out = (1.0 - self.tc.noise) * out + self.tc.noise * mixed
+        return out
 
     def describe(self) -> dict:
         return {"model": self.name, "circuit": self.circ.to_dict(), "train": self.tc.to_dict(),

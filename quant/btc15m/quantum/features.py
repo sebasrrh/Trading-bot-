@@ -50,7 +50,11 @@ def minute_frame(bars: Dict[int, tuple]) -> pd.DataFrame:
     return bars_frame(bars, min(bars), max(bars) + NS_MIN)
 
 
-def build(bars: Dict[int, tuple], cost_bps: float = 10.0, min_edge_bps: float = 0.0) -> pd.DataFrame:
+def build(bars: Dict[int, tuple], cost_bps: float = 10.0, min_edge_bps: float = 0.0,
+          include_open: bool = False) -> pd.DataFrame:
+    """``include_open`` keeps boundaries whose window has not closed yet
+    (R = NaN, y = y_up = -1): the forward paper predictor needs the newest
+    row before its outcome exists. Research datasets leave it off."""
     df = minute_frame(bars)
     c, o, h, lo, v = (df[k].to_numpy(float) for k in ("c", "o", "h", "l", "v"))
     idx = df.index.to_numpy()
@@ -89,15 +93,19 @@ def build(bars: Dict[int, tuple], cost_bps: float = 10.0, min_edge_bps: float = 
     first = int(idx[0]) - int(idx[0]) % (WIN * NS_MIN) + WIN * NS_MIN
     rows = []
     tau = (cost_bps + min_edge_bps) * 1e-4
-    for t in range(first, int(idx[-1]) - WIN * NS_MIN + 1, WIN * NS_MIN):
+    last = int(idx[-1]) + NS_MIN + 1 if include_open else int(idx[-1]) - WIN * NS_MIN + 1
+    for t in range(first, last, WIN * NS_MIN):
         i, j = pos.get(t - NS_MIN), pos.get(t + (WIN - 1) * NS_MIN)
-        if i is None or j is None or i < 1500:  # a day of history for the volume statistics
+        if i is None or i < 1500 or (j is None and not include_open):  # a day of history for the volume statistics
             continue
-        R = lc[j] - lc[i]
         hr = ((t // NS_MIN) % 1440) / 60.0
         row = {k: float(f[i]) for k, f in feats.items()}
-        row.update(hour_sin=np.sin(2 * np.pi * hr / 24), hour_cos=np.cos(2 * np.pi * hr / 24),
-                   ts=t, P=float(c[i]), R=float(R), y=int(1 if R > tau else 0 if R < -tau else 2), y_up=int(R > 0))
+        row.update(hour_sin=np.sin(2 * np.pi * hr / 24), hour_cos=np.cos(2 * np.pi * hr / 24), ts=t, P=float(c[i]))
+        if j is None:
+            row.update(R=float("nan"), y=-1, y_up=-1)
+        else:
+            R = lc[j] - lc[i]
+            row.update(R=float(R), y=int(1 if R > tau else 0 if R < -tau else 2), y_up=int(R > 0))
         rows.append(row)
     out = pd.DataFrame(rows)
     return out.dropna(subset=list(FEATURES)).reset_index(drop=True)
