@@ -178,3 +178,51 @@ def test_experiment_end_to_end_small(tmp_path):
           "--models", "vqc,logistic_pca", "--no-holdout"])
     rep2 = json.load(open(tmp_path / "b" / "quantum_report.json"))
     assert rep2["walk_forward"]["vqc"]["log_loss_pooled"] == rep["walk_forward"]["vqc"]["log_loss_pooled"]
+
+
+def test_qubo_matches_formula_and_qaoa_reaches_optimum():
+    from btc15m.quantum.qaoa import all_bitstrings, portfolio_qubo, select_strategies, solve_all
+
+    rng = np.random.default_rng(0)
+    R = rng.normal(size=(400, 5)) * 1e-3 + rng.normal(size=5) * 2e-4
+    q = portfolio_qubo(R, budget=2, lam_risk=1.0, lam_budget=2.0)
+    mu, S = R.mean(axis=0), np.cov(R, rowvar=False)
+    sc = np.sqrt(np.mean(np.diag(S)))
+    for x in all_bitstrings(5)[[0, 3, 9, 31]]:
+        ref = x @ (S / sc ** 2) @ x - (mu / sc) @ x + 2.0 * (x.sum() - 2) ** 2
+        assert float(q.energy(x)) == pytest.approx(ref, abs=1e-9)
+    out = solve_all(q, p=2, seed=1)
+    assert out["exhaustive"]["gap"] == 0.0 and out["simulated_annealing"]["gap"] == pytest.approx(0.0, abs=1e-12)
+    assert out["qaoa"]["gap"] == pytest.approx(0.0, abs=1e-12) and out["qaoa"]["p_optimal"] > 1 / 2 ** 5
+    sel = select_strategies({f"s{i}": R[:, i] for i in range(5)}, budget=2)
+    assert all(len(v["selected"]) >= 1 for v in sel["methods"].values())
+
+
+def test_hawkes_mle_recovers_simulated_parameters():
+    from btc15m.quantum.hawkes import fit_mle, intensities_at, simulate
+
+    mu = np.array([0.2, 0.2, 0.5, 0.5, 0.4, 0.4])
+    al = np.zeros((6, 6))
+    al[0, 0], al[1, 1], al[0, 5], al[2, 2] = 0.4, 0.4, 0.2, 0.3
+    t, y = simulate(mu, al, 1.0, 3000, seed=1)
+    f = fit_mle(t, y, 3000, betas=(0.3, 1.0, 3.0))
+    assert f["beta"] == 1.0 and f["spectral_radius"] < 1
+    assert np.allclose(f["mu"], mu, atol=0.1) and np.allclose(f["alpha"], al, atol=0.1)
+    assert f["loglik"] > f["loglik_poisson"]  # self-excitation is real here
+    lam = intensities_at(np.array([1.0, t[100] + 1e-9]), t, y, f)
+    assert lam.shape == (2, 6) and np.all(lam >= f["mu"] - 1e-12)
+    # a Poisson process: excitation estimates near zero
+    tp, yp = simulate(mu, np.zeros((6, 6)), 1.0, 2000, seed=2)
+    ap = fit_mle(tp, yp, 2000, betas=(1.0,))["alpha"]
+    assert ap.mean() < 0.03 and ap.max() < 0.2
+
+
+def test_hawkes_signal_study_runs_on_recorded_format():
+    from btc15m.data_pipeline import SyntheticConfig, generate_synthetic
+    from btc15m.quantum.hawkes import signal_study
+    from btc15m.state_engine import preset_config
+
+    ev = list(generate_synthetic(SyntheticConfig(days=0.3, seed=3), progress=False).iter_events())
+    res = signal_study(ev, preset_config("kalshi_spot"), betas=(1.0, 10.0))
+    assert "error" not in res, res.get("error")
+    assert {"obi", "hawkes", "both", "constant", "hawkes_vs_obi"} <= set(res) and res["fit"]["n_events"] > 2000

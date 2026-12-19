@@ -159,6 +159,18 @@ class ModelSpec:
     describe: Optional[Callable[[object], dict]] = None
 
 
+def logreg(C: float = 1.0, max_iter: int = 1000):
+    """LogisticRegression with inverse regularization C, on any scikit-learn
+    version (1.10 renamed it alpha = 1 / C and will drop C in 1.14)."""
+    import inspect
+
+    from sklearn.linear_model import LogisticRegression
+
+    if "alpha" in inspect.signature(LogisticRegression).parameters:
+        return LogisticRegression(alpha=1.0 / C, max_iter=max_iter)
+    return LogisticRegression(C=C, max_iter=max_iter)
+
+
 class _Sk:
     """scikit-learn style classifier adapter (validation slice unused)."""
 

@@ -37,7 +37,7 @@ from typing import Dict, List
 import numpy as np
 
 from .circuits import CircuitConfig, gradient_variance
-from .evaluation import EvalConfig, ModelSpec, SVMCal, _Q, _Sk, _Tuned, compare, evaluate, public
+from .evaluation import EvalConfig, ModelSpec, SVMCal, _Q, _Sk, _Tuned, compare, evaluate, logreg, public
 from .features import build, fingerprint
 from .quantum_kernel import KernelConfig, QuantumGram
 from .vqc import QNNClassifier, TrainConfig, VQCClassifier
@@ -107,7 +107,6 @@ def specs(a) -> List[ModelSpec]:
     by log loss (``_Tuned``): comparable tuning budgets for quantum and
     classical models (Bowles, Ahmed & Schuld, arXiv:2403.07059, show how
     uneven tuning manufactures 'quantum advantage')."""
-    from sklearn.linear_model import LogisticRegression
     from sklearn.neural_network import MLPClassifier
 
     s = a.seed
@@ -134,7 +133,7 @@ def specs(a) -> List[ModelSpec]:
     add("qsvm_angle", "control", "y", "pca",
         [lambda sc=sc: SVMCal(1.0, gram=QuantumGram(KernelConfig("angle", nq, 1, sc)), seed=s) for sc in (0.5, 1.0, 2.0)])
     # classical, same PCA inputs (equal information)
-    add("logistic_pca", "classical", "y_up", "pca", [sk(lambda C=C: LogisticRegression(C=C, max_iter=1000)) for C in (0.01, 0.1, 1.0)])
+    add("logistic_pca", "classical", "y_up", "pca", [sk(lambda C=C: logreg(C, 1000)) for C in (0.01, 0.1, 1.0)])
     add("mlp_pca", "classical", "y_up", "pca",
         [sk(lambda al=al: MLPClassifier((16,), alpha=al, max_iter=400, random_state=s)) for al in (1e-3, 1e-1, 1.0)])
     add("rbf_svm_pca", "classical", "y", "pca", [lambda C=C: SVMCal(C, "rbf", seed=s) for C in (0.3, 1.0, 3.0)])
@@ -144,7 +143,7 @@ def specs(a) -> List[ModelSpec]:
     for inp in ("pca", "full"):
         add(f"xgboost_{inp}", "classical", "y", inp, [sk(lambda n=n, d=d: _xgb(s, n, d)) for n, d in xg])
         add(f"lightgbm_{inp}", "classical", "y", inp, [sk(lambda n=n, lv=lv: _lgb(s, n, lv)) for n, lv in lg])
-    add("logistic_full", "classical", "y", "full", [sk(lambda C=C: LogisticRegression(C=C, max_iter=2000)) for C in (0.01, 0.1, 1.0)])
+    add("logistic_full", "classical", "y", "full", [sk(lambda C=C: logreg(C, 2000)) for C in (0.01, 0.1, 1.0)])
     return out
 
 
