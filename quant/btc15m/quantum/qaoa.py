@@ -22,6 +22,10 @@ Classical comparisons: exhaustive search (exact for n <= 20), simulated
 annealing (single-bit Metropolis, geometric cooling) and greedy addition.
 For a handful of strategies exhaustive search is exact and instant, so QAOA
 can at best match it; the comparison measures how close it gets.
+
+Scaling benchmark (random portfolio QUBOs from simulated strategy returns):
+
+    python -m btc15m.quantum.qaoa --sizes 4,6,8,10 --instances 5 --out artifacts_quantum
 """
 
 from __future__ import annotations
@@ -194,3 +198,51 @@ def select_strategies(net: Dict[str, np.ndarray], budget: int = 2, p: int = 2, s
             "selected": sel, "oos_net_bps_total": float(pr.sum() * 1e4),
             "oos_sharpe": float(np.sqrt(365 * 96) * pr.mean() / sd) if sd > 0 else 0.0}
     return res
+
+
+def benchmark(sizes=(4, 6, 8, 10), instances: int = 5, p: int = 2, seed: int = 0) -> Dict:
+    """Mean gap, approximation ratio, P(optimal) and time per method and size."""
+    rng = np.random.default_rng(seed)
+    out: Dict = {"p": p, "instances": instances, "sizes": {}}
+    for n in sizes:
+        rows = {}
+        for k in range(instances):
+            R = rng.normal(rng.normal(0, 2e-4, n), 2e-3, (2000, n))
+            sols = solve_all(portfolio_qubo(R, max(1, n // 3)), p=p, seed=seed + k)
+            for m, v in sols.items():
+                d = rows.setdefault(m, {"gap": [], "approx_ratio": [], "seconds": [], "optimal": [], "p_optimal": []})
+                d["gap"].append(v["gap"])
+                d["approx_ratio"].append(v["approx_ratio"])
+                d["seconds"].append(v["seconds"])
+                d["optimal"].append(v["gap"] <= 1e-9)
+                if "p_optimal" in v:
+                    d["p_optimal"].append(v["p_optimal"])
+        out["sizes"][str(n)] = {m: {k: float(np.mean(v)) for k, v in d.items() if v} for m, d in rows.items()}
+        q = out["sizes"][str(n)]["qaoa"]
+        print(f"  n={n:2d}  qaoa: optimal {q['optimal'] * 100:5.1f} %  approx {q['approx_ratio']:.3f}  "
+              f"P(opt) {q['p_optimal']:.3f}  {q['seconds']:.2f} s   exhaustive "
+              f"{out['sizes'][str(n)]['exhaustive']['seconds'] * 1e3:.1f} ms", flush=True)
+    return out
+
+
+def main(argv=None) -> None:
+    import argparse
+    import json
+    import os
+
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--sizes", default="4,6,8,10")
+    ap.add_argument("--instances", type=int, default=5)
+    ap.add_argument("--p", type=int, default=2)
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--out", default="artifacts_quantum")
+    a = ap.parse_args(argv)
+    res = benchmark(tuple(int(x) for x in a.sizes.split(",")), a.instances, a.p, a.seed)
+    os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, "qaoa_benchmark.json"), "w") as f:
+        json.dump(res, f, indent=1)
+    print(f"report: {a.out}/qaoa_benchmark.json")
+
+
+if __name__ == "__main__":
+    main()

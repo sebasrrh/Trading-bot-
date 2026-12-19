@@ -171,6 +171,23 @@ QUANTUM_MEMBERS = ["vqc", "qnn", "qsvm_zz"]
 CLASSICAL_MEMBERS = ["xgboost_full", "lightgbm_full", "logistic_full", "mlp_pca", "rbf_svm_pca"]
 
 
+def qaoa_selection(res: Dict[str, dict], seed: int = 0, max_n: int = 10) -> Dict:
+    """Model D on the research models themselves: choose which single models
+    to run together from their walk-forward net returns (QUBO fitted on the
+    first half of the rows, scored on the second), QAOA vs classical solvers."""
+    from .qaoa import select_strategies
+
+    names = [k for k, v in res.items() if v["family"] in ("quantum", "classical")][:max_n]
+    if len(names) < 3:
+        return {}
+    print(f"QAOA strategy selection over {len(names)} models:", flush=True)
+    out = select_strategies({k: res[k]["_net"] for k in names}, budget=max(1, len(names) // 3), seed=seed)
+    for m, v in out["methods"].items():
+        print(f"  {m:20s} gap {v['gap']:.4f}  approx {v['approx_ratio']:.3f}  oos {v['oos_net_bps_total']:+8.1f} bps  "
+              f"{v['seconds']:.2f} s  {','.join(v['selected'])}", flush=True)
+    return out
+
+
 def add_ensembles(res: Dict[str, dict], df, cfg: EvalConfig, holdout: bool, progress: bool = True) -> Dict:
     """Adds ensemble_all (quantum + classical) and ensemble_classical to
     ``res`` in place; returns the members' disagreement statistics."""
@@ -209,6 +226,7 @@ def run(a) -> dict:
     print("walk-forward (development part):", flush=True)
     wf = evaluate(sp, df, cfg, a.qubits)
     dis = add_ensembles(wf, df, cfg, holdout=False)
+    sel = qaoa_selection(wf, a.seed)
     todo = [(qn, cn) for qn, cn in PAIRS if qn in wf and cn in wf]
     pairs = {f"{qn} vs {cn}": compare(wf[qn], wf[cn], cfg, n_tests=len(todo)) for qn, cn in todo}
     hold = {}
@@ -225,7 +243,7 @@ def run(a) -> dict:
                  "last_ts": int(df["ts"].iloc[-1]), "label_counts": {str(k): int(v) for k, v in counts.items()}},
         "config": {k: v for k, v in vars(a).items()}, "eval": vars(cfg) | {"thr_grid_bps": list(cfg.thr_grid_bps)},
         "env": {"python": platform.python_version(), "numpy": np.__version__, "platform": platform.platform()},
-        "walk_forward": public(wf), "pairs": pairs, "disagreement": dis, "holdout": public(hold) if hold else None,
+        "walk_forward": public(wf), "pairs": pairs, "disagreement": dis, "qaoa_selection": sel, "holdout": public(hold) if hold else None,
         "barren_plateau_grad_var": bp, "runtime_s": time.perf_counter() - t0,
     }
     rep["fingerprint"] = hashlib.sha256(json.dumps(rep["config"], sort_keys=True, default=str).encode()
@@ -298,6 +316,16 @@ def markdown(rep: dict) -> str:
             d = rep["walk_forward"].get(k, {}).get("describe", {})
             if d:
                 out.append(f"- {k}: calibration {d.get('calibration')}, last-fold weights {d.get('weights')}")
+        out.append("")
+    sel = rep.get("qaoa_selection") or {}
+    if sel:
+        out += ["## QAOA strategy selection (Model D)", "",
+                f"Choose {sel['budget']} of {len(sel['strategies'])} models from walk-forward net returns; "
+                "QUBO fitted on the first half of the rows, scored out of sample on the second.", "",
+                "| method | energy gap | approx. ratio | seconds | selected | OOS net bps | OOS Sharpe |", "|---|---|---|---|---|---|---|"]
+        for m, v in sel["methods"].items():
+            out.append(f"| {m} | {v['gap']:.4f} | {v['approx_ratio']:.3f} | {v['seconds']:.2f} | {', '.join(v['selected'])} | "
+                       f"{v['oos_net_bps_total']:+.1f} | {v['oos_sharpe']:+.2f} |")
         out.append("")
     out += ["## Barren-plateau check", "", "Variance of d<Z0>/d theta0 over random parameters (shrinks exponentially on a plateau):", ""]
     out += [f"- {k}: {v:.2e}" for k, v in rep["barren_plateau_grad_var"].items()]

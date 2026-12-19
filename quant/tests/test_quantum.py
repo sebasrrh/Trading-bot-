@@ -296,3 +296,33 @@ def test_paper_ledger_freeze_forward_outcome_and_tamper(tmp_path):
     assert not paper.verify(str(path))[0]
     with pytest.raises(RuntimeError):
         paper.Ledger(str(path))
+
+
+def test_dashboard_api_and_final_report_without_artifacts(tmp_path):
+    import json
+    import threading
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+
+    from btc15m.quantum import dashboard, final_report
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), dashboard.make_handler(str(tmp_path)))
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        s = json.load(urllib.request.urlopen(base + "/api/quantum"))
+        assert s["report"] is None and s["ledger"]["records"] == 0 and s["recent"] == []
+        page = urllib.request.urlopen(base + "/").read().decode()
+        assert "EXPERIMENTAL" in page and "PAPER ONLY" in page
+    finally:
+        srv.shutdown()
+    md = final_report.build(str(tmp_path))
+    assert "Missing artifacts" in md and "has not been run" in md
+
+
+def test_qaoa_benchmark_small():
+    from btc15m.quantum.qaoa import benchmark
+
+    r = benchmark((4,), instances=1, p=1)
+    q = r["sizes"]["4"]
+    assert q["exhaustive"]["gap"] == 0 and 0 <= q["qaoa"]["approx_ratio"] <= 1 + 1e-9

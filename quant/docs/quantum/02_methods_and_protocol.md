@@ -7,11 +7,14 @@ Status of each model in the spec:
 | A. VQC (binary, angle encoding, RX/RY/RZ + CNOT layers, sigmoid head, BCE + L2) | implemented, tested | `quantum/vqc.py`, `quantum/circuits.py` |
 | B. Quantum kernel SVM (fidelity kernel, ZZ / ring / angle maps) vs RBF and polynomial | implemented, tested | `quantum/quantum_kernel.py`, `evaluation.SVMCal` |
 | C. QNN (three classes from Born probabilities, parameter shift, clipping, early stop) | implemented, tested | `quantum/vqc.py` |
-| D. QAOA / QUBO strategy selection | not yet (next) | |
-| E. Hawkes process | least-squares + l1 version exists (`lob_hawkes.py`); maximum likelihood not yet | |
-| Ensemble, Platt / isotonic for three classes | Platt for binary models done; ensemble not yet | |
+| D. QAOA / QUBO strategy selection vs exhaustive, annealing, greedy | implemented, tested; run on the models' own walk-forward returns and as a scaling benchmark | `quantum/qaoa.py` |
+| E. Hawkes process by maximum likelihood (6 event types) and its signal study | implemented, tested; needs the bot's order-book recordings | `quantum/hawkes.py` |
+| Stacked ensemble, three-class calibration (none / Platt / isotonic by cross-fit) | implemented, tested; all members vs classical members only | `quantum/ensemble.py` |
+| Sensitivity: depth, shots, depolarizing noise, kernel bandwidth, qubits | implemented | `quantum/sensitivity.py` |
+| Frozen models and forward paper ledger (append-only, hash-chained, idempotent) | implemented, tested; paper only | `quantum/paper.py` |
+| Separate experimental dashboard (read-only, port 8766) | implemented, tested | `quantum/dashboard.py` |
+| Final report built from the artifacts | implemented | `quantum/final_report.py` |
 | GRU / LSTM baselines | not run: PyTorch is not installed and has no wheel for the Mac's Python 3.14 yet | |
-| Paper adapter, dashboard section | not yet; only after the research tests (spec phase 9) | |
 
 ## Simulator
 
@@ -153,12 +156,12 @@ real signal, does not invent one, and does not reward a quantum label.
 - Days 3-6 (done in code): classical benchmarks, VQC, quantum kernels, QNN.
 - Day 7: first real-data run on the user's Mac (120 days of candles).
   Freeze configuration 1: report fingerprint plus config.
-- Days 8-9: QUBO / QAOA for strategy selection, compared with exhaustive
+- Days 8-9 (done in code): QUBO / QAOA for strategy selection, compared with exhaustive
   search, simulated annealing and greedy; Hawkes by maximum likelihood on
   the bot's recordings.
-- Days 10-11: three-class calibration (Platt, isotonic); stacked ensemble
+- Days 10-11 (done in code): three-class calibration (Platt, isotonic); stacked ensemble
   on out-of-fold predictions only.
-- Days 12-14: feature ablation, bandwidth and depth sensitivity, shot
+- Days 12-14 (done in code, except feature ablation): feature ablation, bandwidth and depth sensitivity, shot
   noise, results by regime.
 - Day 15: freeze the selected models.
 - Days 16-20: forward paper evaluation. Separate append-only prediction
@@ -167,3 +170,43 @@ real signal, does not invent one, and does not reward a quantum label.
   predictions, too few to separate a 1-2 bps edge from zero. The forward
   phase continues until the bootstrap CI is narrow enough, without claiming
   significance before then.
+
+## Phases 4 and 8-11 (added)
+
+**Ensemble** (`ensemble.py`). P_ens = sum_m w_m P_m with w on the simplex
+(softmax parameters, L-BFGS, small L2 pull to equal weights), fitted on
+the members' validation predictions; test rows never enter. Binary members
+become three-class with the training share of NEUTRAL. Calibration (none,
+multinomial Platt on log-probabilities, per-class isotonic) is chosen by a
+two-fold chronological cross-fit inside the validation rows. Two ensembles
+on identical rows: `ensemble_all` (quantum + classical) and
+`ensemble_classical`; their paired comparison says whether the quantum
+members add information. Member disagreement: share of rows where every
+member gives E[R] the same sign, and the mean pairwise correlation of E[R].
+
+**Sensitivity** (`sensitivity.py`). One setting at a time, single fixed
+models (no grid). Shots and global depolarizing noise
+(rho -> (1 - p) rho + p I / 2^n, so <Z> shrinks by 1 - p) act at inference
+on the same trained parameters. The ZZ bandwidth sweep records the Gram
+off-diagonal mean and variance (kernel concentration: variance near zero
+means the kernel no longer separates points).
+
+**Frozen models and paper ledger** (`paper.py`). `freeze` trains once
+(last 20 % of rows for candidate choice, Platt and the trade threshold) and
+writes each model with its preprocessing and a SHA-256 manifest. `forward`
+fetches recent candles at every 15-minute boundary, builds the newest row
+from closed minutes only (`features.build(include_open=True)`) and appends
+one prediction per model; once the window closes it appends an outcome
+that references the prediction and its hash. Record i stores
+prev_hash = hash_{i-1}; ids are deterministic per (model, window), so a
+repeated cycle adds nothing. The process refuses to append to a ledger that
+fails verification, and refuses a model whose file hash differs from the
+manifest. Ledger records are never used for training.
+
+**Dashboard** (`dashboard.py`, `quantum_dashboard.html`). Separate process
+on 127.0.0.1:8766, GET only, reads the output folder. Labeled experimental
+and paper-only; the production dashboard (8765) is unchanged.
+
+**Final report** (`final_report.py`). Built only from the artifacts; a
+missing artifact is listed as missing. The verdict line is derived from
+the A/B/C/D classes with the angle-kernel control excluded.

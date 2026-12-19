@@ -179,13 +179,44 @@ Research only: it does not trade, place orders, or touch the live bot, its paper
 - Benchmarks: logistic regression, MLP, RBF and polynomial SVMs, XGBoost and LightGBM, on the same inputs and also on all features.
 - Validation: chronological walk-forward with embargo and a final untouched holdout. Every model gets the same tuning budget. Costs, Sharpe, drawdown and block-bootstrap CIs are reported. Each quantum vs classical comparison is classed A-D with Bonferroni-adjusted CIs.
 - Diagnostics: barren-plateau and kernel-concentration checks, plus positive and negative synthetic controls.
+- Also: QAOA strategy selection (vs exhaustive search, simulated annealing, greedy), a Hawkes order-flow model fitted by maximum likelihood, a calibrated stacked ensemble (all models vs classical only), sensitivity sweeps, frozen models with a forward paper ledger, a separate experimental dashboard and a final report.
 - Docs: `docs/quantum/00_existing_system.md`, `01_literature_review.md` (verified sources), `02_methods_and_protocol.md`.
+
+Run, in order (all write to `artifacts_quantum/`):
 
 ```bash
 python -m btc15m.quantum.experiment --days 120 --out artifacts_quantum
 ```
 
-It downloads 120 days of Coinbase 1-minute candles (cached for reruns) and writes `artifacts_quantum/quantum_report.md` and `.json`.
+```bash
+python -m btc15m.quantum.sensitivity --days 120 --out artifacts_quantum
+```
+
+```bash
+python -m btc15m.quantum.qaoa --out artifacts_quantum
+```
+
+```bash
+python -m btc15m.quantum.hawkes --live-dir live_v2 --out artifacts_quantum
+```
+
+```bash
+python -m btc15m.quantum.paper freeze --days 60 --out artifacts_quantum
+```
+
+```bash
+caffeinate -i python -m btc15m.quantum.paper forward --out artifacts_quantum
+```
+
+```bash
+python -m btc15m.quantum.dashboard --out artifacts_quantum
+```
+
+```bash
+python -m btc15m.quantum.final_report --out artifacts_quantum
+```
+
+The experiment downloads 120 days of Coinbase 1-minute candles (cached for reruns) and writes `quantum_report.md` and `.json`. The forward ledger runs until stopped (one cycle every 15 minutes, paper only); `python -m btc15m.quantum.paper verify` checks its hash chain and `summary` prints results. The dashboard is at <http://127.0.0.1:8766/>, separate from the bot's.
 
 ### Web dashboard
 
