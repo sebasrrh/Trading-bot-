@@ -44,7 +44,9 @@ def main(argv=None) -> int:
     # only the current paper account (after the last --reset-paper)
     last_reset = max((i for i, f in enumerate(fills) if f.get("kind") == "reset"), default=-1)
     last_ta = max((i for i, f in enumerate(fills) if f.get("kind") == "reset_ta"), default=-1)
-    fills = [f for i, f in enumerate(fills) if i > last_reset and (f.get("strategy") != "ta" or i > last_ta)]
+    last_inv = max((i for i, f in enumerate(fills) if f.get("kind") == "reset_inverse"), default=-1)
+    fills = [f for i, f in enumerate(fills) if i > last_reset and (f.get("strategy") != "ta" or i > last_ta)
+             and (not str(f.get("strategy", "")).endswith("_inv") or i > last_inv)]
     if not rows:
         print(f"no settlements in {a.live_dir}/settlements.jsonl yet")
         return 1
@@ -83,7 +85,10 @@ def main(argv=None) -> int:
     agree_w = {r["window_id"] for r in agree}
     bad_w = {r["window_id"] for r in bad}
     print()
-    for strat in ("model", "formula", "ta"):
+    inv = [k for k in ("model_inv", "formula_inv", "ta_inv") if any(f.get("strategy") == k for f in fills)]
+    for strat in ("model", "formula", "ta", *inv):
+        if strat.endswith("_inv") and strat == inv[0]:
+            print("inverse experiment: each *_inv account bets the opposite side of that strategy's bets")
         s = [f for f in settles if f.get("strategy") == strat and _fin(f.get("pnl"))]
         if not s:
             if strat != "ta" or any(f.get("strategy") == "ta" for f in fills):

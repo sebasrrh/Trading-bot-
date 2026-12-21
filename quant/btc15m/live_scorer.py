@@ -134,6 +134,10 @@ class LiveConfig:
     #: keep the saved balances when only the rules changed (logged as a
     #: 'rules_change' record in paper_fills.jsonl)
     upgrade_rules: bool = False
+    #: inverse experiment: extra paper accounts that take the opposite side of
+    #: every bet of each strategy (model_inv, formula_inv, ta_inv). The normal
+    #: accounts and their rules are unchanged; off = no mirror accounts at all
+    inverse: bool = False
     # Kalshi only: wait for Kalshi's strike, skip windows where ours is far from
     # it, and correct probabilities for the Coinbase vs index gap (basis.py)
     settlement_basis: bool = True
@@ -160,6 +164,12 @@ def adapt_engine_config(model_cfg: dict, spec: FeedSpec):
     sv = cfg.venues[SPOT]
     sv.depth_mode, sv.tob_source = spec.depth_mode, spec.tob_source
     return cfg, bool(missing)
+
+
+def st_inverse_off(eng) -> Optional[dict]:
+    """Without --inverse, keep the mirror accounts saved by an earlier run
+    untouched in paper_state.json (turning the experiment back on continues them)."""
+    return getattr(eng, "_kept_inverse", None)
 
 
 class LiveEngine:
@@ -194,6 +204,11 @@ class LiveEngine:
 
             lo, hi = ta.decision_window()
             self.ta_engine = DecisionEngine(dataclasses.replace(dcfg, tau_min_s=lo, tau_max_s=hi))
+        # inverse experiment (--inverse): one mirror account per strategy
+        self.inverse: Dict[str, DecisionEngine] = {}
+        if lcfg.inverse:
+            for k in ("model", "formula") + (("ta",) if ta is not None else ()):
+                self.inverse[f"{k}_inv"] = DecisionEngine(dcfg)
         # with Kalshi quotes, paper positions settle on Kalshi's official result
         self.official = getattr(quotes, "name", "") == "kalshi"
         if self.official:
@@ -410,6 +425,16 @@ class LiveEngine:
         dec_t = self._ta_decide(snap, t, wid, bid, ask, bsz, asz, sh_reasons, sec)
         if dec_t is not None:
             strategies.append(("ta", dec_t[0], dec_t[1]))
+        if self.inverse:
+            from .validation_ev import mirror_decision
+
+            for strat, d, pp in list(strategies):
+                inv = self.inverse.get(f"{strat}_inv")
+                if inv is None:
+                    continue
+                di = mirror_decision(inv, d, pp, bid, ask, wid, bid_size=bsz, ask_size=asz)
+                inv.fill(di, wid, t, pp)
+                strategies.append((f"{strat}_inv", di, pp))
         for strat, d, pp in strategies:
             if d.action != "abstain":
                 self._log_fill({"kind": "fill", "strategy": strat, "ts": t, "window_id": wid, "side": d.action,
@@ -417,7 +442,8 @@ class LiveEngine:
                                 "contracts": d.contracts, "cost": d.cost, "edge": d.edge, "p": pp, "mkt_bid": bid,
                                 "mkt_ask": ask, "bid_size": bsz, "ask_size": asz, "tau_s": snap["tau_s"], **bx,
                                 "ticker": (getattr(self.quotes, "book", None) or {}).get("ticker")})
-                self.live_scores[{"model": "fills", "formula": "fills_base", "ta": "fills_ta"}[strat]] += 1
+                key = {"model": "fills", "formula": "fills_base", "ta": "fills_ta"}.get(strat, f"fills_{strat}")
+                self.live_scores[key] = self.live_scores.get(key, 0) + 1
                 self.save_paper()
         row = dict(snap)
         row.update({k: v for k, v in pv.items()})
@@ -461,7 +487,7 @@ class LiveEngine:
         s = self.pending_settle.get(wid)
         if s is not None:
             return self._finalize(wid, s, y_off if y_off >= 0 else int(s["y"]), (y_off, raw))
-        if wid in self.decision.open or wid in self.shadow.open or y_off < 0:
+        if wid in self.decision.open or wid in self.shadow.open or any(wid in e.open for e in self.inverse.values()) or y_off < 0:
             # e.g. positions restored after a restart: settle without the proxy record
             s = {"window_id": wid, "K_settle": math.nan, "S_T": math.nan, "y": math.nan, "finalized_ts": self.clock.now_ns()}
             if y_off >= 0:
@@ -484,6 +510,10 @@ class LiveEngine:
         ls["pnl"] += pnl
         ls["pnl_base"] += pnl_b
         ls["pnl_ta"] = ls.get("pnl_ta", 0.0) + pnl_t
+        for name, eng in self.inverse.items():
+            v = eng.settle(wid, y, ts)
+            ls[f"pnl_{name}"] = ls.get(f"pnl_{name}", 0.0) + v
+            row[f"pnl_{name}"], row[f"bankroll_{name}"] = v, eng.bankroll
         if official is not None:
             y_off, raw = official
             row["y_official"] = y_off if y_off >= 0 else None
@@ -530,7 +560,14 @@ class LiveEngine:
         out = [("model", self.decision), ("formula", self.shadow)]
         if self.ta_engine is not None:
             out.append(("ta", self.ta_engine))
+        out.extend(self.inverse.items())
         return out
+
+    def _inverse_config(self) -> dict:
+        from dataclasses import asdict
+
+        return {"rule": "opposite side of every bet, same share of the bankroll", "decision": asdict(self.dcfg),
+                "accounts": sorted(self.inverse)}
 
     def _ta_config(self) -> Optional[dict]:
         if self.ta is None:
@@ -548,6 +585,9 @@ class LiveEngine:
             self.bets.clear()
         elif kind == "reset_ta":
             for b in [b for b in self.bets if b["strategy"] == "ta"]:
+                self.bets.remove(b)
+        elif kind == "reset_inverse":
+            for b in [b for b in self.bets if str(b["strategy"]).endswith("_inv")]:
                 self.bets.remove(b)
         elif kind == "fill":
             k, c = int(rec.get("contracts") or 0), rec.get("cost")
@@ -617,7 +657,9 @@ class LiveEngine:
         st = {"config": self._paper_config(), "saved": fmt_ts(self.clock.now_ns()), "model": self.decision.to_state(),
               "formula": self.shadow.to_state(), "live_scores": self.live_scores,
               "basis": self.basis.to_state() if self.basis is not None else None,
-              "ta": {"config": self._ta_config(), "state": self.ta_engine.to_state()} if self.ta_engine is not None else None}
+              "ta": {"config": self._ta_config(), "state": self.ta_engine.to_state()} if self.ta_engine is not None else None,
+              "inverse": ({"config": self._inverse_config(), "state": {k: e.to_state() for k, e in self.inverse.items()}}
+                          if self.inverse else st_inverse_off(self))}
         tmp = self.paper_path + ".tmp"
         try:
             with open(tmp, "w") as f:
@@ -665,11 +707,26 @@ class LiveEngine:
                 self.live_scores["pnl_ta"], self.live_scores["fills_ta"] = 0.0, 0
                 ta_msg = "; TA strategy: new account (new or retrained TA model)"
                 self._log_fill({"kind": "reset_ta", "ts": self.clock.now_ns()})
+        inv_msg = ""
+        if self.inverse:
+            # the mirror accounts are separate: new rules or a new strategy set start them over
+            iv = st.get("inverse") or {}
+            if iv.get("config") == self._inverse_config():
+                for k, e in self.inverse.items():
+                    e.load_state(iv["state"][k])
+                inv_msg = "; inverse experiment: " + ", ".join(f"{k} ${e.bankroll:,.2f}" for k, e in self.inverse.items())
+            else:
+                for k in self.inverse:
+                    self.live_scores[f"pnl_{k}"], self.live_scores[f"fills_{k}"] = 0.0, 0
+                self._log_fill({"kind": "reset_inverse", "ts": self.clock.now_ns()})
+                inv_msg = "; inverse experiment: new mirror accounts"
+        else:
+            self._kept_inverse = st.get("inverse")
         self._replay_bets()
         if upgraded:
             self.save_paper()
         up = " (rules upgraded, balances kept)" if upgraded else ""
-        return f"paper account restored{up} from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}{ta_msg}"
+        return f"paper account restored{up} from {st['saved']} UTC: model ${self.decision.bankroll:,.2f}, formula ${self.shadow.bankroll:,.2f}{ta_msg}{inv_msg}"
 
     # ---- auxiliary tasks -----------------------------------------------------
     async def resync_loop(self) -> None:
@@ -819,6 +876,8 @@ class LiveEngine:
                                  **({"ta": self.ta_engine.tp_ref} if self.ta_engine is not None else {})},
                       "secure_only": {"model": self.decision.secure_only, "formula": self.shadow.secure_only,
                                       **({"ta": self.ta_engine.secure_only} if self.ta_engine is not None else {})},
+                      "inverse": ({k: {"bankroll": e.bankroll, "max_dd": e.max_dd, "open": sum(len(v) for v in e.open.values()),
+                                       "fills": self.live_scores.get(f"fills_{k}", 0)} for k, e in self.inverse.items()} or None),
                       "secure_last": self.secure_last or None, "secure_rules": self.secure_cfg.to_dict(),
                       "rules": self._paper_config()["decision"], "bets": list(self.bets)[-50:][::-1],
                       "ta": ({"bankroll": self.ta_engine.bankroll, "max_dd": self.ta_engine.max_dd,
@@ -1070,6 +1129,8 @@ def main(argv=None) -> None:
                     help="market prices for paper bets: kalshi (KXBTC15M, read-only, default), none, proxy (demo only)")
     ap.add_argument("--kalshi-base", default=None, help="override the Kalshi API base URL (testing)")
     ap.add_argument("--reset-paper", action="store_true", help="start a new paper account in --out (keeps the old file)")
+    ap.add_argument("--inverse", action="store_true",
+                    help="experiment: extra paper accounts that bet the opposite side of every bet (normal accounts unchanged)")
     ap.add_argument("--upgrade-rules", action="store_true", help="keep the saved paper balances when the rules changed (logged as rules_change)")
     ap.add_argument("--ta-model", default=None, help="TA strategy artifact (default artifacts_ta/ta_model.pkl if it exists)")
     ap.add_argument("--no-ta", action="store_true", help="do not run the TA strategy")
@@ -1102,7 +1163,7 @@ def main(argv=None) -> None:
     model = ProbabilityModel.load(a.model)
     kalshi_live = not a.sim and a.quotes == "kalshi"
     lcfg = LiveConfig(cadence_s=a.cadence, dashboard=not a.no_dashboard, out_dir=a.out,
-                      persist_paper=kalshi_live, reset_paper=a.reset_paper, upgrade_rules=a.upgrade_rules,
+                      persist_paper=kalshi_live, reset_paper=a.reset_paper, upgrade_rules=a.upgrade_rules, inverse=a.inverse,
                       settlement_basis=not a.no_basis, composite=not a.no_composite)
     os.makedirs(a.out, exist_ok=True)
 

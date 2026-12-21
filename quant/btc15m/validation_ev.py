@@ -616,3 +616,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def mirror_decision(eng: "DecisionEngine", d: Decision, p: float, bid: float, ask: float, wid: int,
+                    bid_size: float = math.nan, ask_size: float = math.nan) -> Decision:
+    """The opposite of bet ``d`` (inverse experiment): when the strategy buys
+    YES, buy NO, and the other way round, at the market price of that side,
+    staking the same share of this account's bankroll (fees, slippage, whole
+    contracts and the book's depth as for any bet). No bet when ``d`` is no
+    bet. ``eng`` is the mirror account; its own edge rule is not applied."""
+    if d.action == "abstain":
+        return Decision("abstain", "mirror:" + d.reason)
+    c = eng.cfg
+    if eng.entries.get(wid, 0) >= c.max_entries_per_window:
+        return Decision("abstain", "window_cap")
+    side = "buy_no" if d.action == "buy_yes" else "buy_yes"
+    if not (np.isfinite(bid) and np.isfinite(ask)):
+        return Decision("abstain", "no_quote")
+    px = min((ask if side == "buy_yes" else 1.0 - bid) + c.slippage, 0.999)
+    stake = d.frac * eng.bankroll
+    k = stake / (px + eng.fee(px))
+    avail = ask_size if side == "buy_yes" else bid_size
+    if avail == avail:
+        k = min(k, avail)
+    if c.integer_contracts:
+        k = math.floor(k + 1e-9)
+    if k < 1 or stake <= 0:
+        return Decision("abstain", "stake_below_one_contract")
+    cost = px + eng.order_fee(px, k) / k
+    q = p if side == "buy_yes" else 1.0 - p  # the strategy's own probability of this side
+    edge = q - cost
+    return Decision(side, "mirror", edge, cost, k * cost / eng.bankroll, k, k * edge)
