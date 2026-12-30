@@ -1,5 +1,5 @@
 {
-  "generated_at_ms": 1798024609320,
+  "generated_at_ms": 1798630788255,
   "freeze": {
     "strategy": "ema_4h_crossover",
     "strategy_version": "forward-1",
@@ -9,39 +9,39 @@
     "forward_start_ms": 1797321600000
   },
   "decisions": {
-    "count": 48,
+    "count": 90,
     "by_action": {
-      "no_trade": 48
+      "no_trade": 90
     },
     "latest": {
       "action": "no_trade",
-      "bar_open_ms": 1797998400000,
-      "close": 47437.9,
-      "decision_at_ms": 1798012800000,
-      "ema_fast": 46204.924340651894,
-      "ema_slow": 52422.185648846855,
+      "bar_open_ms": 1798603200000,
+      "close": 48623.19,
+      "decision_at_ms": 1798617600000,
+      "ema_fast": 48289.03388211528,
+      "ema_slow": 51174.16052438476,
       "provenance": "forward",
-      "record_delay_ms": 11708403,
-      "recorded_at_ms": 1798024508403,
+      "record_delay_ms": 13087041,
+      "recorded_at_ms": 1798630687041,
       "state_long": false
     }
   },
   "monitoring": {
-    "runs": 26,
-    "decisions_with_timely_run": 10,
-    "decision_coverage": 0.20833333333333334,
-    "ws_sessions": 26,
+    "runs": 48,
+    "decisions_with_timely_run": 15,
+    "decision_coverage": 0.16666666666666666,
+    "ws_sessions": 48,
     "ws_observation_errors": 0,
     "ws_reconnects": 0,
     "ws_sessions_disconnected_at_check": 0,
-    "ws_messages": 542856,
+    "ws_messages": 813369,
     "ws_invalid_messages": 0,
     "book_gaps": 0,
     "book_corruptions": 0,
-    "liquidity_observations": 26,
-    "liquidity_vetoes": 3,
+    "liquidity_observations": 48,
+    "liquidity_vetoes": 4,
     "liquidity_veto_reasons": {
-      "volatile_book": 3
+      "volatile_book": 4
     },
     "rest_rejected_rows": 0,
     "events": {},
@@ -49,14 +49,14 @@
   },
   "window": {
     "start_ms": 1797321600000,
-    "end_ms": 1798024500000,
-    "bars_15m": 781
+    "end_ms": 1798630200000,
+    "bars_15m": 1454
   },
-  "weeks_observed": 1.162202380952381,
+  "weeks_observed": 2.1636904761904763,
   "results": {
     "signal_ledger": {
       "equity": {
-        "days": 8.135416666666666,
+        "days": 15.145833333333334,
         "start_equity": 27.77777777777778,
         "end_equity": 27.77777777777778,
         "net_return": 0.0,
@@ -84,7 +84,7 @@
     },
     "paper_ledger": {
       "equity": {
-        "days": 8.135416666666666,
+        "days": 15.145833333333334,
         "start_equity": 27.77777777777778,
         "end_equity": 27.77777777777778,
         "net_return": 0.0,
@@ -112,38 +112,38 @@
     },
     "buy_and_hold": {
       "equity": {
-        "days": 8.135416666666666,
+        "days": 15.145833333333334,
         "start_equity": 27.77777777777778,
-        "end_equity": 29.631678825345542,
-        "net_return": 0.06674043771243943,
+        "end_equity": 30.694898242324864,
+        "net_return": 0.10501633672369515,
         "cagr": null,
         "max_drawdown": -0.0425225872319005,
-        "max_drawdown_days": 2,
+        "max_drawdown_days": 5,
         "first_10pct_drawdown": null,
-        "sharpe": 4.98738801956006,
-        "sortino": 11.517640674188037,
+        "sharpe": 4.946359127443695,
+        "sortino": 11.199524670377178,
         "sharpe_ci95": null,
-        "psr_vs_0": 0.7880629959729022,
-        "exposure": 0.998719590268886,
-        "turnover_per_year": 85.44997114890411,
+        "psr_vs_0": 0.8629772296030702,
+        "exposure": 0.9993122420907841,
+        "turnover_per_year": 44.54987825325458,
         "skipped_min_notional": 0
       },
       "trades": {
         "trades": 1,
         "episodes": 1,
-        "mean_net_bps": 677.1138338545235,
-        "median_net_bps": 677.1138338545235,
-        "mean_gross_bps": 702.7696889507173,
-        "mean_cost_bps": 25.655855096193836,
+        "mean_net_bps": 1065.441234933424,
+        "median_net_bps": 1065.441234933424,
+        "mean_gross_bps": 1092.0301953319479,
+        "mean_cost_bps": 26.588960398523653,
         "win_rate": 1.0,
-        "avg_win_bps": 677.1138338545235,
+        "avg_win_bps": 1065.441234933424,
         "avg_loss_bps": null,
         "profit_factor": null,
-        "expectancy_bps": 677.1138338545235,
-        "best_bps": 677.1138338545235,
-        "worst_bps": 677.1138338545235,
-        "sum_net_log": 0.06551746374072621,
-        "avg_bars_held": 780.0,
+        "expectancy_bps": 1065.441234933424,
+        "best_bps": 1065.441234933424,
+        "worst_bps": 1065.441234933424,
+        "sum_net_log": 0.10124175634594665,
+        "avg_bars_held": 1453.0,
         "exit_reasons": {
           "period_end": 1
         },
@@ -153,14 +153,14 @@
         "t_stat": null
       },
       "costs": {
-        "total_quote": 0.07017416919080527,
-        "total_bps_of_initial": 25.262700908689897
+        "total_quote": 0.07272640879120137,
+        "total_bps_of_initial": 26.181507164832496
       },
       "completed_trades": 0
     },
     "no_trade": {
       "equity": {
-        "days": 8.135416666666666,
+        "days": 15.145833333333334,
         "start_equity": 27.77777777777778,
         "end_equity": 27.77777777777778,
         "net_return": 0.0,
@@ -195,8 +195,8 @@
   },
   "evaluation": {
     "verdict": "IN PROGRESS",
-    "reason": "1.2 of 12 initial weeks observed",
-    "weeks_observed": 1.162202380952381,
+    "reason": "2.2 of 12 initial weeks observed",
+    "weeks_observed": 2.1636904761904763,
     "independent_completed_trades": 0,
     "next_review_week": 12,
     "live_trading": "disabled; requires the owner's explicit approval"
